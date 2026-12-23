@@ -1,6 +1,6 @@
 # SuCor
 
-Susceptibility, eddy-current and motion correction of echo-planar images from an opposite phase-encoding pair: the ground covered by FSL `topup` and `eddy`. A C99 port of SuCor in [DIPY](https://dipy.org) ([#4343](https://github.com/dipy/dipy/pull/4343)), with the same options and equivalent results. It needs only zlib, and runs in the browser.
+Susceptibility, eddy-current and motion correction of echo-planar images from an opposite phase-encoding pair: the ground covered by FSL `topup` and `eddy`. A C99 port of SuCor [[SUCORREF]](#reference) in [DIPY](https://dipy.org) ([#4343](https://github.com/dipy/dipy/pull/4343)), with the same options and equivalent results. It needs only zlib, and runs in the browser.
 
 ```bash
 make                                                              # builds bin/sucor
@@ -79,3 +79,7 @@ Rerun `test/reference.sh DIPY_CLONE VENV` after fixing any setup failure. The sc
 For optional local pairs, link `PA.nii.gz` and `AP.nii.gz` under `benchmark/local/<name>/` (`drdwi`, `hbn` or `csi`). Include matching `.bval` and `.bvec` files for diffusion. Git ignores this directory.
 
 DIPY's field changes by about 0.05 voxels rms when its input changes by one rounding error, because the refinement is chaotic. End to end, results are therefore compared with that spread, not voxel by voxel.
+
+## Reference
+
+[SUCORREF] S. Chigurupati and E. Garyfallidis, "[SuCor: Susceptibility Distortion Correction via Parameter-Free and Self-Regularized Optimal Transport](https://arxiv.org/abs/2603.16758)", arXiv:2603.16758, 2026.
