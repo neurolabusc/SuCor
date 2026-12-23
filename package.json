@@ -1,0 +1,25 @@
+{
+  "name": "@niivue/sucor",
+  "version": "0.2.0",
+  "description": "Susceptibility, eddy-current and motion correction for echo-planar MRI using WebAssembly",
+  "license": "BSD-3-Clause",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/neurolabusc/SuCor.git"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./build/wasm/sucor.js",
+    "./worker.js": "./build/wasm/worker.js",
+    "./threaded": "./build/wasm/threaded/sucor.js",
+    "./threaded/worker.js": "./build/wasm/threaded/worker.js"
+  },
+  "files": [
+    "NOTICE.md",
+    "build/wasm/{sucor.js,worker.js,sucor_core.mjs,sucor_core.wasm}",
+    "build/wasm/threaded/{sucor.js,worker.js,sucor_core.mjs,sucor_core.wasm}"
+  ],
+  "scripts": {
+    "prepack": "make wasm && make wasm THREADS=1 WASM_DIR=build/wasm/threaded"
+  }
+}

@@ -1,0 +1,31 @@
+<!doctype html>
+<!-- Runs the worker on a phantom. After `make wasm`: serve the repository root, open test/browser.html -->
+<title>sucor: running</title>
+<pre id="log"></pre>
+<script type="module">
+const dim = [40, 44, 24], n = dim[0] * dim[1] * dim[2];
+const plus = new Int16Array(n), minus = new Int16Array(n), truth = new Float32Array(n);
+const head = (x, y, z) => 600 / (1 + Math.exp((Math.hypot(x / 0.7, y / 0.78, z / 0.85) - 1) * 20)) * (1 + 0.5 * Math.sin(9 * x) * Math.cos(8 * y) * Math.cos(5 * z));
+let i = 0;
+for (let c = 0; c < dim[2]; c++) for (let b = 0; b < dim[1]; b++) for (let a = 0; a < dim[0]; a++, i++) {
+  const x = 2 * a / (dim[0] - 1) - 1, z = 2 * c / (dim[2] - 1) - 1, h = 2 / (dim[1] - 1);
+  const u = (k) => 2.5 * Math.exp(-(x * x + (k * h - 1.4) ** 2 + z * z) / 0.25);
+  truth[i] = u(b);
+  // first-order distortion: the correction undoes a shift of +-u
+  plus[i] = head(x, (b - u(b)) * h - 1, z) * (1 - (u(b + 0.5) - u(b - 0.5)));
+  minus[i] = head(x, (b + u(b)) * h - 1, z) * (1 + (u(b + 0.5) - u(b - 0.5)));
+}
+const log = (s) => { document.getElementById("log").textContent += s + "\n"; };
+const worker = new Worker("../build/wasm/worker.js", { type: "module" }), t0 = performance.now();
+worker.onerror = (e) => { log("worker failed: " + e.message); document.title = "sucor: FAIL"; };
+worker.onmessage = ({ data: { progress, result, error } }) => {
+  if (progress) return log(progress);
+  if (error) { document.title = "sucor: FAIL"; return log(error); }
+  let e = 0, t = 0;
+  for (let k = 0; k < n; k++) if (plus[k] > 60) { e += (result.field[k] - truth[k]) ** 2; t += truth[k] ** 2; }
+  const rel = Math.sqrt(e / t), ok = rel < 0.25 && result.plus.length === n;
+  log(`field error / field ${rel.toFixed(3)} (limit 0.25), ${Math.round(performance.now() - t0)} ms`);
+  document.title = ok ? "sucor: ok" : "sucor: FAIL";
+};
+worker.postMessage({ id: 1, job: { dim, affine: [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1], peAxis: 1, plus: { data: plus }, minus: { data: minus } } });
+</script>

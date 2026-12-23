@@ -1,0 +1,145 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      NOTARIZE: ${{ matrix.os == 'macos-15' && github.event_name == 'release' && vars.MACOS_SIGNING == 'true' }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - if: runner.os == 'Linux'
+        run: |
+          make -j4 release
+          mkdir dist
+          tar -czf dist/sucor-linux-x86_64.tar.gz LICENSE NOTICE.md -C build/release sucor
+      - if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: UCRT64
+          install: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib
+      - if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: make -j4 release CC=gcc OS=Windows_NT
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          mkdir dist
+          Compress-Archive build/release/sucor.exe,LICENSE,NOTICE.md dist/sucor-windows-x86_64.zip
+      - if: runner.os == 'macOS' && env.NOTARIZE != 'true'
+        run: |
+          make -j4 release
+          mkdir dist
+          tar -czf dist/sucor-macos-universal.tar.gz LICENSE NOTICE.md -C build/release sucor
+      - if: env.NOTARIZE == 'true'
+        uses: apple-actions/import-codesign-certs@288b8ec97b82c66b6f2a6baaf7acc8dfbcbe331c # v7
+        with:
+          p12-file-base64: ${{ secrets.MACOS_CERTIFICATE }}
+          p12-password: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      - if: env.NOTARIZE == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          CODE_SIGN_SIGNATURE: Developer ID Application
+          NOTARY_PROFILE: sucor
+        run: |
+          xcrun notarytool store-credentials "$NOTARY_PROFILE" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD"
+          scripts/notarize.sh
+      - if: runner.os == 'macOS'
+        run: |
+          lipo build/release/sucor -verify_arch arm64
+          lipo build/release/sucor -verify_arch x86_64
+      - if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sucor-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  wasm:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: emscripten-core/setup-emsdk@667eb33f24e84e7f362c16d8d7fff0629a73e15e # v15
+        with:
+          version: 7.0.5
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - name: Check versions and test the packed modules
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          grep -Fx "#define SUCOR_VERSION \"$version\"" src/sucor.h
+          test -z "$TAG" || test "$TAG" = "v$version"
+          make wasm-test
+          make wasm THREADS=1 WASM_DIR=build/wasm/threaded
+          npm pack --ignore-scripts
+          tmp=$(mktemp -d)
+          npm install --prefix "$tmp" --ignore-scripts --no-audit --no-fund ./*.tgz
+          cp test/npm.mjs "$tmp/"
+          node "$tmp/npm.mjs"
+      - if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: sucor-npm
+          path: '*.tgz'
+          if-no-files-found: error
+
+  assets:
+    if: github.event_name == 'release'
+    needs: [native, wasm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: sucor-*
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          sha256sum sucor-* niivue-sucor-*.tgz > SHA256SUMS
+          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" sucor-* niivue-sucor-*.tgz SHA256SUMS
+
+  npm:
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: assets
+    runs-on: ubuntu-24.04
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: sucor-npm
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_PROVENANCE: ${{ github.event.repository.visibility == 'public' }}
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "//registry.npmjs.org/:_authToken=\${NPM_TOKEN}" > .npmrc
+          fi
+          npm publish ./*.tgz --access public --ignore-scripts

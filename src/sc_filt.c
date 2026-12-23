@@ -1,0 +1,377 @@
+// sc_filt.c -- the scipy.ndimage operations SuCor uses, with scipy's borders.
+#include "sc_core.h"
+#include "sc_simd.h"
+
+static inline int border_index(int i, int n, int border) {
+	if (i >= 0 && i < n) return i;
+	if (border == SC_NEAREST) return i < 0 ? 0 : n - 1;
+	// d c b a | a b c d | d c b a
+	const int period = 2 * n;
+	i %= period;
+	if (i < 0) i += period;
+	return i < n ? i : period - 1 - i;
+}
+
+// Half of the normalized kernel: w[0] is the center.
+static double *gauss_kernel(double sigma, int r) {
+	double *w = SC_NEW(double, (size_t)r + 1);
+	if (!w) return NULL;
+	double sum = 0;
+	for (int j = 0; j <= r; j++) {
+		w[j] = exp(-0.5 / (sigma * sigma) * j * j);
+		sum += j ? 2 * w[j] : w[j];
+	}
+	for (int j = 0; j <= r; j++) w[j] /= sum;
+	return w;
+}
+
+double sc_fwhm_sigma(double fwhm) { return fwhm / sqrt(8 * log(2)); }
+
+void sc_block_dims(const int d[3], int ss, int o[3]) {
+	for (int a = 0; a < 3; a++) o[a] = (d[a] + ss - 1) / ss;
+}
+
+// Linear interpolation of one axis: samples i[0], i[1], weight w on the second.
+typedef struct { int *i[2]; double *w; char *out; } axis_table;
+
+static void tables_free(axis_table t[3]) {
+	for (int a = 0; a < 3; a++) { free(t[a].i[0]); free(t[a].i[1]); free(t[a].w); free(t[a].out); }
+}
+static int tables(axis_table t[3], const int d[3]) {
+	int ok = 1;
+	for (int a = 0; a < 3; a++) {
+		const size_t n = (size_t)d[a];
+		t[a].i[0] = SC_NEW(int, n); t[a].i[1] = SC_NEW(int, n);
+		t[a].w = SC_NEW(double, n); t[a].out = (char *)calloc(n, 1);
+		ok = ok && t[a].i[0] && t[a].i[1] && t[a].w && t[a].out;
+	}
+	return ok;
+}
+static void table_set(axis_table *t, int i, double x, int n) {
+	const int f = (int)floor(x);
+	t->i[0][i] = f;
+	t->i[1][i] = f < n - 1 ? f + 1 : f;
+	t->w[i] = x - f;
+}
+
+#define CAT_(a, b) a##b
+#define CAT(a, b) CAT_(a, b)
+typedef double wide __attribute__((vector_size(32)));
+#define REAL float
+#define NAME(x) CAT(x, _f)
+#include "sc_filt.inc"
+#undef REAL
+#undef NAME
+#define REAL double
+#define NAME(x) CAT(x, _d)
+#include "sc_filt.inc"
+
+int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p) {
+	return gauss_f(src, dst, tmp, d, sigma, order, border, p);
+}
+
+// Python's round(s * 0.5): ties to even.
+void sc_half_dims(const int d[3], int o[3]) {
+	for (int a = 0; a < 3; a++) o[a] = (int)rint(d[a] * 0.5);
+}
+
+// The corner samples of both grids coincide. Like scipy, a coordinate that
+// rounding puts past the last sample gives 0.
+int sc_half_f(const float *v, const int d[3], float *out) {
+	int o[3];
+	axis_table t[3];
+	sc_half_dims(d, o);
+	int ok = tables(t, o);
+	for (int a = 0; ok && a < 3; a++) {
+		const double ratio = o[a] > 1 ? (double)(d[a] - 1) / (double)(o[a] - 1) : 1.0;
+		for (int i = 0; i < o[a]; i++) {
+			const double x = i * ratio;
+			if (x > d[a] - 1) t[a].out[i] = 1;
+			table_set(&t[a], i, sc_min(x, d[a] - 1), d[a]);
+		}
+	}
+	tctx_f c = { v, out, d, o, t };
+	if (ok) tri_planes_f(0, (size_t)o[0], &c, NULL);
+	tables_free(t);
+	return ok;
+}
+
+// ------------------------------------------------------------ cubic B-spline
+
+#define SPLINE_PAD 12 // scipy's
+
+// Interpolation coefficients of one line (scipy's ni_splines.c recursions).
+static void prefilter_line(double *c, int n, int mirror) {
+	const double z = sqrt(3.0) - 2.0;
+	if (n < 2) return;
+	for (int i = 0; i < n; i++) c[i] *= 6.0;
+	double zi = z;
+	if (mirror) {
+		const double zn = pow(z, n - 1);
+		c[0] += zn * c[n - 1];
+		for (int i = 1; i < n - 1; i++, zi *= z) c[0] += zi * (c[i] + zn * c[n - 1 - i]);
+		c[0] /= 1 - zn * zn;
+	} else {
+		const double zn = pow(z, n), c0 = c[0];
+		c[0] += zn * c[n - 1];
+		for (int i = 1; i < n; i++, zi *= z) c[0] += zi * (c[i] + zn * c[n - 1 - i]);
+		c[0] = c[0] * z / (1 - zn * zn) + c0;
+	}
+	for (int i = 1; i < n; i++) c[i] += z * c[i - 1];
+	if (mirror) c[n - 1] = (z * c[n - 2] + c[n - 1]) * z / (z * z - 1);
+	else c[n - 1] *= z / (z - 1);
+	for (int i = n - 2; i >= 0; i--) c[i] = z * (c[i + 1] - c[i]);
+}
+
+typedef struct { double *c; const double *M; double *out; const int *d; int pd[3]; int axis, zero; } spline_ctx;
+
+static void prefilter_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const spline_ctx *s = (const spline_ctx *)arg;
+	const int n = s->pd[s->axis];
+	const size_t stride = s->axis == 2 ? 1 : s->axis == 1 ? (size_t)s->pd[2] : (size_t)s->pd[1] * (size_t)s->pd[2];
+	double *line = (double *)ws;
+	for (size_t u = i0; u < i1; u++) {
+		double *p = s->c + (u / stride) * stride * (size_t)n + u % stride;
+		for (int i = 0; i < n; i++) line[i] = p[(size_t)i * stride];
+		prefilter_line(line, n, s->zero);
+		for (int i = 0; i < n; i++) p[(size_t)i * stride] = line[i];
+	}
+}
+
+static void spline_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const spline_ctx *s = (const spline_ctx *)arg;
+	const int *d = s->d, pd0 = s->pd[0], pd1 = s->pd[1], pd2 = s->pd[2];
+	const size_t ps1 = (size_t)pd2, ps0 = (size_t)pd1 * ps1;
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		for (int j = 0; j < d[1]; j++) {
+			double *dst = s->out + (i * (size_t)d[1] + (size_t)j) * (size_t)d[2];
+			for (int k = 0; k < d[2]; k++) {
+				double w[3][4], acc = 0;
+				int at[3];
+				for (int a = 0; a < 3; a++) {
+					double x = s->M[4 * a] * (double)i + s->M[4 * a + 1] * j + s->M[4 * a + 2] * k + s->M[4 * a + 3] + SPLINE_PAD;
+					if (!s->zero) x = x < 0 ? 0 : x > s->pd[a] - 1 ? s->pd[a] - 1 : x;
+					else x = x < -4 ? -4 : x > s->pd[a] + 4 ? s->pd[a] + 4 : x; // all support outside
+					const double f = floor(x), y = x - f, z = 1 - y;
+					at[a] = (int)f - 1;
+					w[a][0] = z * z * z / 6;
+					w[a][1] = (y * y * (y - 2) * 3 + 4) / 6;
+					w[a][2] = (z * z * (z - 2) * 3 + 4) / 6;
+					w[a][3] = 1 - w[a][0] - w[a][1] - w[a][2];
+				}
+				if (at[0] >= 0 && at[0] + 3 < pd0 && at[1] >= 0 && at[1] + 3 < pd1 && at[2] >= 0 && at[2] + 3 < pd2) {
+					const double *base = s->c + (size_t)at[0] * ps0 + (size_t)at[1] * ps1 + (size_t)at[2];
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+					const float64x2_t wz0 = vld1q_f64(w[2]), wz1 = vld1q_f64(w[2] + 2);
+					for (int p = 0; p < 4; p++) {
+						const double *plane = base + (size_t)p * ps0;
+						double psum = 0;
+						for (int q = 0; q < 4; q++) {
+							const double *row = plane + (size_t)q * ps1;
+							const float64x2_t s2 = vaddq_f64(vmulq_f64(wz0, vld1q_f64(row)), vmulq_f64(wz1, vld1q_f64(row + 2)));
+							psum += w[1][q] * vaddvq_f64(s2);
+						}
+						acc += w[0][p] * psum;
+					}
+#else
+					for (int p = 0; p < 4; p++) {
+						const double *plane = base + (size_t)p * ps0;
+						double psum = 0;
+						for (int q = 0; q < 4; q++) {
+							const double *row = plane + (size_t)q * ps1;
+							psum += w[1][q] * (w[2][0] * row[0] + w[2][1] * row[1] + w[2][2] * row[2] + w[2][3] * row[3]);
+						}
+						acc += w[0][p] * psum;
+					}
+#endif
+				} else {
+					for (int p = 0; p < 4; p++) {
+						int x = at[0] + p;
+						if (x < 0 || x >= pd0) { if (s->zero) continue; x = x < 0 ? 0 : pd0 - 1; }
+						for (int q = 0; q < 4; q++) {
+							int y = at[1] + q;
+							if (y < 0 || y >= pd1) { if (s->zero) continue; y = y < 0 ? 0 : pd1 - 1; }
+							const double *row = s->c + (size_t)x * ps0 + (size_t)y * ps1;
+							double sum = 0;
+							for (int r = 0; r < 4; r++) {
+								int z = at[2] + r;
+								if (z < 0 || z >= pd2) { if (s->zero) continue; z = z < 0 ? 0 : pd2 - 1; }
+								sum += w[2][r] * row[z];
+							}
+							acc += w[0][p] * w[1][q] * sum;
+						}
+					}
+				}
+				dst[k] = acc;
+			}
+		}
+	}
+}
+
+int sc_spline_affine(const double *v, const int d[3], const double M[12], int zero, double *out, sc_pool *p) {
+	spline_ctx s = { NULL, M, out, d, { d[0] + 2 * SPLINE_PAD, d[1] + 2 * SPLINE_PAD, d[2] + 2 * SPLINE_PAD }, 0, zero };
+	const size_t nv = (size_t)s.pd[0] * (size_t)s.pd[1] * (size_t)s.pd[2];
+	double *c = s.c = SC_NEW(double, nv);
+	if (!c) return 0;
+	for (int i = 0; i < s.pd[0]; i++)
+		for (int j = 0; j < s.pd[1]; j++)
+			for (int k = 0; k < s.pd[2]; k++) {
+				const int x = i - SPLINE_PAD, y = j - SPLINE_PAD, z = k - SPLINE_PAD;
+				const int cx = border_index(x, d[0], SC_NEAREST), cy = border_index(y, d[1], SC_NEAREST), cz = border_index(z, d[2], SC_NEAREST);
+				*c++ = zero && (cx != x || cy != y || cz != z) ? 0 : v[((size_t)cx * (size_t)d[1] + (size_t)cy) * (size_t)d[2] + (size_t)cz];
+			}
+	int ok = 1;
+	for (s.axis = 0; ok && s.axis < 3; s.axis++)
+		ok = sc_parallel(p, nv / (size_t)s.pd[s.axis], prefilter_task, &s, sizeof(double) * (size_t)s.pd[s.axis]);
+	if (ok) ok = sc_parallel(p, (size_t)d[0], spline_task, &s, 0);
+	free(s.c);
+	return ok;
+}
+
+// ------------------------------------------------------ masks and statistics
+
+// Binary erosion by the 6-neighbor cross; outside the volume counts as empty.
+int sc_erode(unsigned char *m, const int d[3], int iterations) {
+	const size_t s0 = (size_t)d[1] * (size_t)d[2], s1 = (size_t)d[2], nv = (size_t)d[0] * s0;
+	unsigned char *t = SC_NEW(unsigned char, nv);
+	if (!t) return 0;
+	for (int it = 0; it < iterations; it++) {
+		memcpy(t, m, nv);
+		size_t q = 0;
+		for (int i = 0; i < d[0]; i++)
+			for (int j = 0; j < d[1]; j++)
+				for (int k = 0; k < d[2]; k++, q++)
+					m[q] = i > 0 && i < d[0] - 1 && j > 0 && j < d[1] - 1 && k > 0 && k < d[2] - 1
+					    && t[q] && t[q - s0] && t[q + s0] && t[q - s1] && t[q + s1] && t[q - 1] && t[q + 1];
+	}
+	free(t);
+	return 1;
+}
+
+// k-th smallest, partially sorts x
+static double sc_select(double *x, size_t n, size_t k) {
+	ptrdiff_t lo = 0, hi = (ptrdiff_t)n - 1;
+	const ptrdiff_t kk = (ptrdiff_t)k;
+	while (lo < hi) {
+		const double a = x[lo], b = x[lo + (hi - lo) / 2], c = x[hi];
+		const double piv = a < b ? (b < c ? b : a < c ? c : a) : (a < c ? a : b < c ? c : b);
+		ptrdiff_t i = lo, j = hi;
+		while (i <= j) {
+			while (x[i] < piv) i++;
+			while (x[j] > piv) j--;
+			if (i <= j) { const double t = x[i]; x[i++] = x[j]; x[j--] = t; }
+		}
+		if (kk <= j) hi = j;
+		else if (kk >= i) lo = i;
+		else break;
+	}
+	return x[k];
+}
+
+// Splits x into blocks of samples below, inside and above the bracket [lo, hi].
+#define SPLIT 65536
+typedef struct { const double *x; size_t n; double lo, hi; size_t *less, *at; double *mid; } split;
+static void split_count(size_t i0, size_t i1, void *arg, void *ws) {
+	const split *s = (const split *)arg;
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t end = (b + 1) * SPLIT < s->n ? (b + 1) * SPLIT : s->n;
+		size_t less = 0, upto = 0;
+		for (size_t i = b * SPLIT; i < end; i++) { less += s->x[i] < s->lo; upto += !(s->x[i] > s->hi); }
+		s->less[b] = less;
+		s->at[b + 1] = upto - less;
+	}
+}
+static void split_take(size_t i0, size_t i1, void *arg, void *ws) {
+	const split *s = (const split *)arg;
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t end = (b + 1) * SPLIT < s->n ? (b + 1) * SPLIT : s->n;
+		double *m = s->mid + s->at[b];
+		for (size_t i = b * SPLIT; i < end; i++) if (!(s->x[i] < s->lo || s->x[i] > s->hi)) *m++ = s->x[i];
+	}
+}
+
+// Exact order statistic(s) without modifying x for large arrays: samples a
+// tight bracket so that few elements enter quickselect. Falls back to
+// in-place sc_select if the bracket misses or has too many ties.
+static int sc_select_bracket(const double *x, size_t n, size_t k, int neighbor, double *out_a, double *out_b, sc_pool *p) {
+	enum { NS = 8192, SIDE = 136 }; // 3 standard deviations of the rank among the samples
+	if (n < 8 * NS) return 0;
+	double *samp = SC_NEW(double, NS); // too large for the stack of a WASM thread
+	if (!samp) return 0;
+	for (int i = 0; i < NS; i++) samp[i] = x[(uint64_t)i * (n - 1) / (NS - 1)]; // size_t has 32 bits in WASM
+	const int pos = (int)((double)k * (NS - 1.0) / (double)(n - 1));
+	const double lo_piv = sc_select(samp, NS, (size_t)(pos > SIDE ? pos - SIDE : 0));
+	const double hi_piv = sc_select(samp, NS, (size_t)(pos + SIDE < NS - 1 ? pos + SIDE : NS - 1));
+	free(samp);
+	if (!(lo_piv < hi_piv)) return 0;
+	const size_t cap = n / 3 + 64, nb = (n + SPLIT - 1) / SPLIT;
+	size_t *counts = SC_NEW(size_t, 2 * nb + 1);
+	if (!counts) return 0;
+	split s = { x, n, lo_piv, hi_piv, counts, counts + nb, NULL };
+	sc_parallel(p, nb, split_count, &s, 0);
+	size_t n_less = 0;
+	s.at[0] = 0;
+	for (size_t b = 0; b < nb; b++) { n_less += s.less[b]; s.at[b + 1] += s.at[b]; }
+	const size_t n_mid = s.at[nb], mk = k - n_less;
+	// the neighbor must be inside as well
+	if (n_mid <= cap && k >= n_less + (neighbor < 0) && k + (neighbor > 0) < n_less + n_mid) s.mid = SC_NEW(double, n_mid);
+	if (s.mid) sc_parallel(p, nb, split_take, &s, 0);
+	free(counts);
+	if (!s.mid) return 0;
+	double *mid = s.mid;
+	*out_a = sc_select(mid, n_mid, mk);
+	if (neighbor < 0) {
+		*out_b = mid[0];
+		for (size_t i = 1; i < mk; i++) *out_b = sc_max(*out_b, mid[i]);
+	} else if (neighbor > 0) {
+		*out_b = mid[mk + 1];
+		for (size_t i = mk + 2; i < n_mid; i++) *out_b = sc_min(*out_b, mid[i]);
+	}
+	free(mid);
+	return 1;
+}
+
+static double sc_median(double *x, size_t n, sc_pool *p) {
+	double hi, lo;
+	if (sc_select_bracket(x, n, n / 2, n % 2 ? 0 : -1, &hi, &lo, p))
+		return n % 2 ? hi : 0.5 * (lo + hi);
+	hi = sc_select(x, n, n / 2);
+	if (n % 2) return hi;
+	lo = x[0];
+	for (size_t i = 1; i < n / 2; i++) if (x[i] > lo) lo = x[i];
+	return 0.5 * (lo + hi);
+}
+
+typedef struct { double *x, m; size_t n; } deviation;
+static void deviation_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const deviation *d = (const deviation *)arg;
+	(void)ws;
+	const size_t end = i1 * SPLIT < d->n ? i1 * SPLIT : d->n;
+	for (size_t i = i0 * SPLIT; i < end; i++) d->x[i] = fabs(d->x[i] - d->m);
+}
+
+double sc_mad_sd(double *x, size_t n, sc_pool *p) {
+	deviation d = { x, sc_median(x, n, p), n };
+	sc_parallel(p, (n + SPLIT - 1) / SPLIT, deviation_task, &d, 0);
+	return sc_median(x, n, p) / 0.6744897501960817;
+}
+
+// numpy's default, interpolating as numpy does: the result is compared for ties.
+double sc_percentile(double *x, size_t n, double q) {
+	const double h = (double)(n - 1) * (q / 100.0);
+	const size_t k = (size_t)h;
+	const double t = h - (double)k;
+	double a, b;
+	if (sc_select_bracket(x, n, k, k + 1 < n ? 1 : 0, &a, &b, NULL)) {
+		if (k + 1 >= n) return a;
+		return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t;
+	}
+	a = sc_select(x, n, k);
+	if (k + 1 >= n) return a;
+	b = x[k + 1];
+	for (size_t i = k + 2; i < n; i++) if (x[i] < b) b = x[i];
+	return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t;
+}
