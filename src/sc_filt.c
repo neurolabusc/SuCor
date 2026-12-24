@@ -12,9 +12,9 @@ static inline int border_index(int i, int n, int border) {
 	return i < n ? i : period - 1 - i;
 }
 
-// Half of the normalized kernel: w[0] is the center.
-static double *gauss_kernel(double sigma, int r) {
-	double *w = SC_NEW(double, (size_t)r + 1);
+// Half of the normalized kernel: w[0] is the center. Uses stack buf if r <= 64.
+static double *gauss_kernel(double sigma, int r, double *sbuf) {
+	double *w = r <= 64 ? sbuf : SC_NEW(double, (size_t)r + 1);
 	if (!w) return NULL;
 	double sum = 0;
 	for (int j = 0; j <= r; j++) {
@@ -54,9 +54,13 @@ static void table_set(axis_table *t, int i, double x, int n) {
 	t->w[i] = x - f;
 }
 
+#define SEG 1024 // samples of a row in one unit of work (fits L1/L2 across 2r+1 neighbors)
 #define CAT_(a, b) a##b
 #define CAT(a, b) CAT_(a, b)
-typedef double wide __attribute__((vector_size(32)));
+typedef double pair __attribute__((vector_size(16)));
+#ifdef SC_AVX2
+typedef double quad __attribute__((vector_size(32)));
+#endif
 #define REAL float
 #define NAME(x) CAT(x, _f)
 #include "sc_filt.inc"
@@ -67,7 +71,10 @@ typedef double wide __attribute__((vector_size(32)));
 #include "sc_filt.inc"
 
 int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p) {
-	return gauss_f(src, dst, tmp, d, sigma, order, border, p);
+	return gauss_f(src, dst, tmp, d, sigma, order, border, p, NULL);
+}
+int sc_gauss_into_max_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p, double *out_max) {
+	return gauss_f(src, dst, tmp, d, sigma, order, border, p, out_max);
 }
 
 // Python's round(s * 0.5): ties to even.
@@ -79,9 +86,19 @@ void sc_half_dims(const int d[3], int o[3]) {
 // rounding puts past the last sample gives 0.
 int sc_half_f(const float *v, const int d[3], float *out) {
 	int o[3];
-	axis_table t[3];
 	sc_half_dims(d, o);
-	int ok = tables(t, o);
+	int si0[3][256], si1[3][256];
+	double sw[3][256];
+	char so[3][256];
+	const int use_stack = o[0] <= 256 && o[1] <= 256 && o[2] <= 256;
+	axis_table t[3];
+	int ok = 1;
+	if (use_stack) {
+		for (int a = 0; a < 3; a++) {
+			t[a].i[0] = si0[a]; t[a].i[1] = si1[a]; t[a].w = sw[a]; t[a].out = so[a];
+			memset(so[a], 0, (size_t)o[a]);
+		}
+	} else ok = tables(t, o);
 	for (int a = 0; ok && a < 3; a++) {
 		const double ratio = o[a] > 1 ? (double)(d[a] - 1) / (double)(o[a] - 1) : 1.0;
 		for (int i = 0; i < o[a]; i++) {
@@ -91,8 +108,12 @@ int sc_half_f(const float *v, const int d[3], float *out) {
 		}
 	}
 	tctx_f c = { v, out, d, o, t };
+#ifdef SC_AVX2
+	if (ok) { if (sc_avx2()) tri_planes_avx2_f(0, (size_t)o[0], &c, NULL); else tri_planes_f(0, (size_t)o[0], &c, NULL); }
+#else
 	if (ok) tri_planes_f(0, (size_t)o[0], &c, NULL);
-	tables_free(t);
+#endif
+	if (!use_stack) tables_free(t);
 	return ok;
 }
 
@@ -209,6 +230,70 @@ static void spline_task(size_t i0, size_t i1, void *arg, void *ws) {
 	}
 }
 
+#ifdef SC_AVX2
+SC_AVX2_FN static void spline_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const spline_ctx *s = (const spline_ctx *)arg;
+	const int *d = s->d, pd0 = s->pd[0], pd1 = s->pd[1], pd2 = s->pd[2];
+	const size_t ps1 = (size_t)pd2, ps0 = (size_t)pd1 * ps1;
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		for (int j = 0; j < d[1]; j++) {
+			double *dst = s->out + (i * (size_t)d[1] + (size_t)j) * (size_t)d[2];
+			for (int k = 0; k < d[2]; k++) {
+				double w[3][4], acc = 0;
+				int at[3];
+				for (int a = 0; a < 3; a++) {
+					double x = s->M[4 * a] * (double)i + s->M[4 * a + 1] * j + s->M[4 * a + 2] * k + s->M[4 * a + 3] + SPLINE_PAD;
+					if (!s->zero) x = x < 0 ? 0 : x > s->pd[a] - 1 ? s->pd[a] - 1 : x;
+					else x = x < -4 ? -4 : x > s->pd[a] + 4 ? s->pd[a] + 4 : x;
+					const double f = floor(x), y = x - f, z = 1 - y;
+					at[a] = (int)f - 1;
+					w[a][0] = z * z * z / 6;
+					w[a][1] = (y * y * (y - 2) * 3 + 4) / 6;
+					w[a][2] = (z * z * (z - 2) * 3 + 4) / 6;
+					w[a][3] = 1 - w[a][0] - w[a][1] - w[a][2];
+				}
+				if (at[0] >= 0 && at[0] + 3 < pd0 && at[1] >= 0 && at[1] + 3 < pd1 && at[2] >= 0 && at[2] + 3 < pd2) {
+					const double *base = s->c + (size_t)at[0] * ps0 + (size_t)at[1] * ps1 + (size_t)at[2];
+					const __m256d wz = _mm256_loadu_pd(w[2]);
+					__m256d vtot = _mm256_setzero_pd();
+					for (int p = 0; p < 4; p++) {
+						const double *plane = base + (size_t)p * ps0;
+						__m256d pvec = _mm256_mul_pd(_mm256_set1_pd(w[1][0]), _mm256_loadu_pd(plane));
+						pvec = _mm256_fmadd_pd(_mm256_set1_pd(w[1][1]), _mm256_loadu_pd(plane + ps1), pvec);
+						pvec = _mm256_fmadd_pd(_mm256_set1_pd(w[1][2]), _mm256_loadu_pd(plane + 2 * ps1), pvec);
+						pvec = _mm256_fmadd_pd(_mm256_set1_pd(w[1][3]), _mm256_loadu_pd(plane + 3 * ps1), pvec);
+						vtot = _mm256_fmadd_pd(_mm256_set1_pd(w[0][p]), pvec, vtot);
+					}
+					const __m256d prod = _mm256_mul_pd(vtot, wz);
+					const __m128d lo = _mm256_castpd256_pd128(prod), hi = _mm256_extractf128_pd(prod, 1);
+					double tmp[2]; _mm_storeu_pd(tmp, _mm_add_pd(lo, hi));
+					acc = tmp[0] + tmp[1];
+				} else {
+					for (int p = 0; p < 4; p++) {
+						int x = at[0] + p;
+						if (x < 0 || x >= pd0) { if (s->zero) continue; x = x < 0 ? 0 : pd0 - 1; }
+						for (int q = 0; q < 4; q++) {
+							int y = at[1] + q;
+							if (y < 0 || y >= pd1) { if (s->zero) continue; y = y < 0 ? 0 : pd1 - 1; }
+							const double *row = s->c + (size_t)x * ps0 + (size_t)y * ps1;
+							double sum = 0;
+							for (int r = 0; r < 4; r++) {
+								int z = at[2] + r;
+								if (z < 0 || z >= pd2) { if (s->zero) continue; z = z < 0 ? 0 : pd2 - 1; }
+								sum += w[2][r] * row[z];
+							}
+							acc += w[0][p] * w[1][q] * sum;
+						}
+					}
+				}
+				dst[k] = acc;
+			}
+		}
+	}
+}
+#endif
+
 int sc_spline_affine(const double *v, const int d[3], const double M[12], int zero, double *out, sc_pool *p) {
 	spline_ctx s = { NULL, M, out, d, { d[0] + 2 * SPLINE_PAD, d[1] + 2 * SPLINE_PAD, d[2] + 2 * SPLINE_PAD }, 0, zero };
 	const size_t nv = (size_t)s.pd[0] * (size_t)s.pd[1] * (size_t)s.pd[2];
@@ -224,7 +309,13 @@ int sc_spline_affine(const double *v, const int d[3], const double M[12], int ze
 	int ok = 1;
 	for (s.axis = 0; ok && s.axis < 3; s.axis++)
 		ok = sc_parallel(p, nv / (size_t)s.pd[s.axis], prefilter_task, &s, sizeof(double) * (size_t)s.pd[s.axis]);
-	if (ok) ok = sc_parallel(p, (size_t)d[0], spline_task, &s, 0);
+	if (ok) {
+#ifdef SC_AVX2
+		ok = sc_parallel(p, (size_t)d[0], sc_avx2() ? spline_task_avx2 : spline_task, &s, 0);
+#else
+		ok = sc_parallel(p, (size_t)d[0], spline_task, &s, 0);
+#endif
+	}
 	free(s.c);
 	return ok;
 }

@@ -137,8 +137,8 @@ sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_o
 	sc_status st = SC_ERR_MEM;
 	if (!buf || !m) goto done;
 	double *ca = buf, *cb = ca + h.nv, *f = cb + h.nv, *lr = f + h.nv, *den = lr + h.nv, *tmp = den + h.nv;
-	sc_block_mean_d(a, g->d, 2, ca);
-	sc_block_mean_d(b, g->d, 2, cb);
+	sc_block_mean_d(a, g->d, 2, ca, pool);
+	sc_block_mean_d(b, g->d, 2, cb, pool);
 	if ((st = estimate(&h, ca, cb, o, pool, f))) goto done;
 	st = SC_ERR_MEM;
 	if (!sc_pullback(&h, ca, f, 1, 0, ca, pool) || !sc_pullback(&h, cb, f, -1, 0, cb, pool)) goto done;

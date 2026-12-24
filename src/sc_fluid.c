@@ -27,37 +27,46 @@ static void cdf_line_f(const float *v, int n, float *cdf) {
 
 // cm: the CDF at the mapped edges e - 0.5 + sign * ue. sm: its slope, 0 where
 // the edge left the image. w, il: weight and index of the interpolation.
+// Four edges at a time without branches: rounding to the nearest edge is a coin toss.
 static void sample_arm(const float *restrict cdf, const float *restrict ue, float sign, int n,
                        float *restrict cm, float *restrict sm, float *restrict w, int *restrict il) {
 	const float hi = (float)n - 0.5f, top = (float)(n - 1);
-	for (int e = 0; e <= n; e++) {
+	const v4f vhi = v4_set(hi), vtop = v4_set(top), half = v4_set(0.5f), lo = v4_set(-0.5f), zero = v4_set(0), one = v4_set(1);
+	int e = 0;
+	for (; e + 4 <= n + 1; e += 4) {
+		const v4f raw = (v4_float((v4i){ e, e + 1, e + 2, e + 3 }) - half) + v4_set(sign) * v4_load(ue + e);
+		v4f me = v4_pick(raw < lo, lo, raw);
+		me = v4_pick(me > vhi, vhi, me);
+		v4f f = v4_float(v4_floor(me)); // not floor(me + 0.5): that rounds to the wrong side at edges on the grid
+		f = v4_pick(me > f + half, f + one, f);
+		f = v4_pick(f < zero, zero, f);
+		f = v4_pick(f > vtop, vtop, f);
+		const v4f we = me - (f - half);
+		const v4i i = __builtin_convertvector(f, v4i);
+		const v4f p = v4_pairs(cdf + i[0], cdf + i[1]), q = v4_pairs(cdf + i[2], cdf + i[3]);
+		const v4f c = V4_SHUFFLE(p, q, 0, 2, 4, 6), slope = V4_SHUFFLE(p, q, 1, 3, 5, 7) - c;
+		v4_store(w + e, we);
+		memcpy(il + e, &i, sizeof(i));
+		v4_store(cm + e, we * slope + c);
+		v4_store(sm + e, v4_and(raw == me, one) * slope);
+	}
+	for (; e <= n; e++) {
 		const float raw = ((float)e - 0.5f) + sign * ue[e];
 		float me = raw < -0.5f ? -0.5f : raw;
 		me = me > hi ? hi : me;
-		// not floor(me + 0.5): that rounds to the wrong side at edges on the grid
 		float f = floorf(me);
 		f = me > f + 0.5f ? f + 1 : f;
 		f = f < 0 ? 0 : f;
 		f = f > top ? top : f;
 		w[e] = me - (f - 0.5f);
 		il[e] = (int)f;
-		sm[e] = raw == me ? 1.0f : 0.0f;
-	}
-	int e = 0;
-	for (; e + 4 <= n + 1; e += 4) {
-		const v4f p = v4_pairs(cdf + il[e], cdf + il[e + 1]), q = v4_pairs(cdf + il[e + 2], cdf + il[e + 3]);
-		const v4f c = V4_SHUFFLE(p, q, 0, 2, 4, 6), slope = V4_SHUFFLE(p, q, 1, 3, 5, 7) - c;
-		v4_store(cm + e, v4_load(w + e) * slope + c);
-		v4_store(sm + e, v4_load(sm + e) * slope);
-	}
-	for (; e <= n; e++) {
 		const float c = cdf[il[e]], slope = cdf[il[e] + 1] - c;
 		cm[e] = w[e] * slope + c;
-		sm[e] *= slope;
+		sm[e] = (raw == me ? 1.0f : 0.0f) * slope;
 	}
 }
 
-#define LINE_WS 7 // floats per edge
+#define LINE_WS 10 // floats per edge
 
 // Squared differences of the two corrected lines; g: g0 times the gradient in
 // u. On return ws[2m..] holds minus the gradient in the PE- CDF at the mapped
@@ -66,26 +75,44 @@ static double line_ssd(const float *ca, const float *cb, const float *u, float *
 	const int m = n + 1;
 	float *restrict ue = ws, *restrict cma = ws + m, *restrict cmb = ws + 2 * m, *restrict sa = ws + 3 * m;
 	float *restrict sb = ws + 4 * m, *restrict w = ws + 5 * m, *restrict wa = ws + 6 * m;
+	float *restrict ga = ws + 7 * m, *restrict gb = ws + 8 * m, *restrict res = ws + 9 * m; // ga, gb: from the edge before
 	double ssd = 0;
 	for (int e = 1; e < n; e++) ue[e] = (u[e - 1] + u[e]) * 0.5f;
 	ue[0] = n > 2 ? ue[1] : u[0];
 	ue[n] = n > 2 ? ue[n - 1] : u[n - 1];
 	sample_arm(ca, ue, 1, n, cma, sa, wa, il);
 	sample_arm(cb, ue, -1, n, cmb, sb, w, il);
-	// from here ue holds the gradient in the edge displacements
-	float pa = 0, pb = 0;
-	for (int e = 0; e < n; e++) {
-		const float da = cma[e + 1] - cma[e], db = cmb[e + 1] - cmb[e];
-		const float res = fabsf(da) - fabsf(db), per = res * 2 * g0;
-		ssd += (double)res * (double)res;
-		const float ga = da > 0 ? per : da < 0 ? -per : 0, gb = db > 0 ? per : db < 0 ? -per : 0;
-		cmb[e] = pb - gb;
-		ue[e] = (pa - ga) * sa[e] + cmb[e] * sb[e];
-		pa = ga;
-		pb = gb;
+	// the gradient in each voxel's difference of the two CDFs
+	const v4f vg0 = v4_set(g0), zero = v4_set(0);
+	ga[0] = gb[0] = 0;
+	int e = 0;
+	for (; e + 4 <= n; e += 4) {
+		const v4f da = v4_load(cma + e + 1) - v4_load(cma + e), db = v4_load(cmb + e + 1) - v4_load(cmb + e);
+		const v4f r = v4_abs(da) - v4_abs(db), per = r * v4_set(2) * vg0;
+		v4_store(res + e, r);
+		v4_store(ga + e + 1, v4_pick(da > zero, per, v4_pick(da < zero, -per, zero)));
+		v4_store(gb + e + 1, v4_pick(db > zero, per, v4_pick(db < zero, -per, zero)));
 	}
-	cmb[n] = pb;
-	ue[n] = pa * sa[n] + pb * sb[n];
+	for (; e < n; e++) {
+		const float da = cma[e + 1] - cma[e], db = cmb[e + 1] - cmb[e];
+		const float r = fabsf(da) - fabsf(db), per = r * 2 * g0;
+		res[e] = r;
+		ga[e + 1] = da > 0 ? per : da < 0 ? -per : 0;
+		gb[e + 1] = db > 0 ? per : db < 0 ? -per : 0;
+	}
+	for (e = 0; e < n; e++) ssd += (double)res[e] * (double)res[e];
+	// from here ue holds the gradient in the edge displacements
+	for (e = 0; e + 4 <= n; e += 4) {
+		const v4f c = v4_load(gb + e) - v4_load(gb + e + 1);
+		v4_store(cmb + e, c);
+		v4_store(ue + e, (v4_load(ga + e) - v4_load(ga + e + 1)) * v4_load(sa + e) + c * v4_load(sb + e));
+	}
+	for (; e < n; e++) {
+		cmb[e] = gb[e] - gb[e + 1];
+		ue[e] = (ga[e] - ga[e + 1]) * sa[e] + cmb[e] * sb[e];
+	}
+	cmb[n] = gb[n];
+	ue[n] = ga[n] * sa[n] + gb[n] * sb[n];
 	if (n > 2) { ue[1] += ue[0]; ue[n - 1] += ue[n]; ue[0] = ue[n] = 0; }
 	for (int k = 0; k < n; k++) g[k] = ue[k + 1] * 0.5f + ue[k] * 0.5f;
 	if (n <= 2) { // the end edges follow their voxel alone
@@ -95,10 +122,146 @@ static double line_ssd(const float *ca, const float *cb, const float *u, float *
 	return ssd;
 }
 
+#ifdef SC_AVX2
+SC_AVX2_FN static inline void sample_arm_avx2(const float *restrict cdf, const float *restrict ue, float sign, int n,
+                                              float *restrict cm, float *restrict sm, float *restrict w, int *restrict il, int need_wi) {
+	const float hi = (float)n - 0.5f, top = (float)(n - 1);
+	const __m256 vhi = _mm256_set1_ps(hi), vtop = _mm256_set1_ps(top), vsign = _mm256_set1_ps(sign);
+	const __m256 half = _mm256_set1_ps(0.5f), lo = _mm256_set1_ps(-0.5f), zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.0f);
+	const __m256 ramp_f = _mm256_setr_ps(0, 1, 2, 3, 4, 5, 6, 7);
+	const __m256i ramp_i = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+	const __m256i winmask = _mm256_set1_epi32(~7);
+	int e = 0;
+	for (; e + 8 <= n + 1; e += 8) {
+		const __m256 ve = _mm256_add_ps(_mm256_set1_ps((float)e), ramp_f);
+		const __m256 raw = _mm256_add_ps(_mm256_sub_ps(ve, half), _mm256_mul_ps(vsign, _mm256_loadu_ps(ue + e)));
+		const __m256 me = _mm256_min_ps(_mm256_max_ps(raw, lo), vhi);
+		__m256 f = _mm256_floor_ps(me);
+		f = _mm256_blendv_ps(f, _mm256_add_ps(f, one), _mm256_cmp_ps(me, _mm256_add_ps(f, half), _CMP_GT_OQ));
+		f = _mm256_min_ps(_mm256_max_ps(f, zero), vtop);
+		const __m256 we = _mm256_sub_ps(me, _mm256_sub_ps(f, half));
+		const __m256i vi = _mm256_cvttps_epi32(f);
+		const int i0 = _mm_cvtsi128_si32(_mm256_castsi256_si128(vi));
+		const __m256i exp_i = _mm256_add_epi32(_mm256_set1_epi32(i0), ramp_i);
+		__m256 c, c1;
+		if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(vi, exp_i)) == -1) {
+			c = _mm256_loadu_ps(cdf + i0);
+			c1 = _mm256_loadu_ps(cdf + i0 + 1);
+		} else {
+			const __m256i delta = _mm256_sub_epi32(vi, _mm256_set1_epi32(i0));
+			if (_mm256_testz_si256(delta, winmask) && i0 + 8 <= n) {
+				c = _mm256_permutevar8x32_ps(_mm256_loadu_ps(cdf + i0), delta);
+				c1 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(cdf + i0 + 1), delta);
+			} else {
+				c = _mm256_i32gather_ps(cdf, vi, 4);
+				c1 = _mm256_i32gather_ps(cdf + 1, vi, 4);
+			}
+		}
+		const __m256 slope = _mm256_sub_ps(c1, c);
+		if (need_wi) {
+			_mm256_storeu_ps(w + e, we);
+			_mm256_storeu_si256((__m256i *)(il + e), vi);
+		}
+		_mm256_storeu_ps(cm + e, _mm256_add_ps(_mm256_mul_ps(we, slope), c));
+		_mm256_storeu_ps(sm + e, _mm256_and_ps(_mm256_cmp_ps(raw, me, _CMP_EQ_OQ), slope));
+	}
+	for (; e <= n; e++) {
+		const float raw = ((float)e - 0.5f) + sign * ue[e];
+		float me = raw < -0.5f ? -0.5f : raw;
+		me = me > hi ? hi : me;
+		float f = floorf(me);
+		f = me > f + 0.5f ? f + 1 : f;
+		f = f < 0 ? 0 : f;
+		f = f > top ? top : f;
+		const float we = me - (f - 0.5f);
+		const int idx = (int)f;
+		if (need_wi) { w[e] = we; il[e] = idx; }
+		const float c = cdf[idx], slope = cdf[idx + 1] - c;
+		cm[e] = we * slope + c;
+		sm[e] = (raw == me ? 1.0f : 0.0f) * slope;
+	}
+}
+
+SC_AVX2_FN static inline double line_ssd_avx2_core(const float *ca, const float *cb, const float *u, float *restrict g, int n, float g0,
+                                                   float *restrict ws, int *restrict il, int need_wi) {
+	const int m = n + 1;
+	float *restrict ue = ws, *restrict cma = ws + m, *restrict cmb = ws + 2 * m, *restrict sa = ws + 3 * m;
+	float *restrict sb = ws + 4 * m, *restrict w = ws + 5 * m, *restrict wa = ws + 6 * m;
+	float *restrict ga = ws + 7 * m, *restrict gb = ws + 8 * m;
+	const __m256 half = _mm256_set1_ps(0.5f), zero = _mm256_setzero_ps(), absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	const __m256 vg0_2 = _mm256_set1_ps(2.0f * g0);
+	int e = 1;
+	for (; e + 8 <= n; e += 8) _mm256_storeu_ps(ue + e, _mm256_mul_ps(_mm256_add_ps(_mm256_loadu_ps(u + e - 1), _mm256_loadu_ps(u + e)), half));
+	for (; e < n; e++) ue[e] = (u[e - 1] + u[e]) * 0.5f;
+	ue[0] = n > 2 ? ue[1] : u[0];
+	ue[n] = n > 2 ? ue[n - 1] : u[n - 1];
+	sample_arm_avx2(ca, ue, 1, n, cma, sa, wa, il, 0);
+	sample_arm_avx2(cb, ue, -1, n, cmb, sb, w, il, need_wi);
+	ga[0] = gb[0] = 0;
+	__m256d ssd_lo = _mm256_setzero_pd(), ssd_hi = _mm256_setzero_pd();
+	for (e = 0; e + 8 <= n; e += 8) {
+		const __m256 da = _mm256_sub_ps(_mm256_loadu_ps(cma + e + 1), _mm256_loadu_ps(cma + e));
+		const __m256 db = _mm256_sub_ps(_mm256_loadu_ps(cmb + e + 1), _mm256_loadu_ps(cmb + e));
+		const __m256 r = _mm256_sub_ps(_mm256_and_ps(da, absmask), _mm256_and_ps(db, absmask));
+		const __m256 per = _mm256_mul_ps(r, vg0_2);
+		const __m256 neg = _mm256_sub_ps(zero, per);
+		_mm256_storeu_ps(ga + e + 1, _mm256_blendv_ps(_mm256_blendv_ps(zero, neg, _mm256_cmp_ps(da, zero, _CMP_LT_OQ)), per, _mm256_cmp_ps(da, zero, _CMP_GT_OQ)));
+		_mm256_storeu_ps(gb + e + 1, _mm256_blendv_ps(_mm256_blendv_ps(zero, neg, _mm256_cmp_ps(db, zero, _CMP_LT_OQ)), per, _mm256_cmp_ps(db, zero, _CMP_GT_OQ)));
+		const __m256d r0 = _mm256_cvtps_pd(_mm256_castps256_ps128(r));
+		const __m256d r1 = _mm256_cvtps_pd(_mm256_extractf128_ps(r, 1));
+		ssd_lo = _mm256_fmadd_pd(r0, r0, ssd_lo);
+		ssd_hi = _mm256_fmadd_pd(r1, r1, ssd_hi);
+	}
+	const __m256d s4 = _mm256_add_pd(ssd_lo, ssd_hi);
+	double stmp[2]; _mm_storeu_pd(stmp, _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1)));
+	double ssd = stmp[0] + stmp[1];
+	for (; e < n; e++) {
+		const float da = cma[e + 1] - cma[e], db = cmb[e + 1] - cmb[e];
+		const float r = fabsf(da) - fabsf(db), per = r * 2 * g0;
+		ssd += (double)r * (double)r;
+		ga[e + 1] = da > 0 ? per : da < 0 ? -per : 0;
+		gb[e + 1] = db > 0 ? per : db < 0 ? -per : 0;
+	}
+	for (e = 0; e + 8 <= n; e += 8) {
+		const __m256 c = _mm256_sub_ps(_mm256_loadu_ps(gb + e), _mm256_loadu_ps(gb + e + 1));
+		const __m256 a = _mm256_sub_ps(_mm256_loadu_ps(ga + e), _mm256_loadu_ps(ga + e + 1));
+		_mm256_storeu_ps(cmb + e, c);
+		_mm256_storeu_ps(ue + e, _mm256_add_ps(_mm256_mul_ps(a, _mm256_loadu_ps(sa + e)), _mm256_mul_ps(c, _mm256_loadu_ps(sb + e))));
+	}
+	for (; e < n; e++) {
+		cmb[e] = gb[e] - gb[e + 1];
+		ue[e] = (ga[e] - ga[e + 1]) * sa[e] + cmb[e] * sb[e];
+	}
+	cmb[n] = gb[n];
+	ue[n] = ga[n] * sa[n] + gb[n] * sb[n];
+	if (n > 2) { ue[1] += ue[0]; ue[n - 1] += ue[n]; ue[0] = ue[n] = 0; }
+	int k = 0;
+	for (; k + 8 <= n; k += 8)
+		_mm256_storeu_ps(g + k, _mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(ue + k + 1), half), _mm256_mul_ps(_mm256_loadu_ps(ue + k), half)));
+	for (; k < n; k++) g[k] = ue[k + 1] * 0.5f + ue[k] * 0.5f;
+	if (n <= 2) {
+		g[0] += ue[0] * 0.5f;
+		g[n - 1] += ue[n] * 0.5f;
+	}
+	return ssd;
+}
+SC_AVX2_FN static double line_ssd_avx2(const float *ca, const float *cb, const float *u, float *restrict g, int n, float g0, float *restrict ws, int *restrict il) {
+	return line_ssd_avx2_core(ca, cb, u, g, n, g0, ws, il, 0);
+}
+#endif
+
 void sc_ssd_grad(const float *ca, const float *cb, const float *u, int nline, int n, double den, float *g, double *ssd) {
 	const size_t m = (size_t)n + 1;
 	float *ws = SC_NEW(float, LINE_WS * m);
 	int *il = SC_NEW(int, m);
+#ifdef SC_AVX2
+	if (sc_avx2()) {
+		for (size_t i = 0; ws && il && i < (size_t)nline; i++)
+			ssd[i] = line_ssd_avx2(ca + i * m, cb + i * m, u + i * (size_t)n, g + i * (size_t)n, n, (float)(1.0 / den), ws, il);
+		free(ws); free(il);
+		return;
+	}
+#endif
 	for (size_t i = 0; ws && il && i < (size_t)nline; i++)
 		ssd[i] = line_ssd(ca + i * m, cb + i * m, u + i * (size_t)n, g + i * (size_t)n, n, (float)(1.0 / den), ws, il);
 	free(ws);
@@ -129,103 +292,166 @@ static void cdf_task(size_t i0, size_t i1, void *arg, void *ws) {
 
 // The moved PE- volume (trilinear, 0 outside) along one line, with its
 // derivatives in the voxel position.
-static void moved_line(const level *l, size_t line, float *restrict b, double *restrict dj, double *restrict xs) {
-	const int *vd = l->vd, n = l->d[2];
-	const double at[2] = { (double)(line / (size_t)l->d[1]), (double)(line % (size_t)l->d[1]) };
+static void moved_line(const level *l, size_t line, float *restrict b, double *restrict dj) {
+	const int *vd = l->vd, vd0 = vd[0], vd1 = vd[1], vd2 = vd[2], n = l->d[2];
+	const size_t s1 = (size_t)vd2, s0 = (size_t)vd1 * s1;
+	const double x0 = (double)(line / (size_t)l->d[1]) * l->lstep[0] + l->origin[0];
+	const double x1 = (double)(line % (size_t)l->d[1]) * l->lstep[1] + l->origin[1];
+	const double z0 = l->origin[2], dz = l->lstep[2];
+	double j0[3], djk[3];
+	for (int q = 0; q < 3; q++) {
+		const double invs = 1.0 / l->spacing[q];
+		j0[q] = (l->M[4 * q] * x0 + l->M[4 * q + 1] * x1 + l->M[4 * q + 2] * z0 + l->M[4 * q + 3]) * invs;
+		djk[q] = (l->M[4 * q + 2] * dz) * invs;
+	}
+	const float *vol = l->vol;
 	for (int k = 0; k < n; k++) {
-		const double x[3] = { at[0] * l->lstep[0] + l->origin[0], at[1] * l->lstep[1] + l->origin[1], k * l->lstep[2] + l->origin[2] };
-		double t[3], val = 0, g[3] = { 0, 0, 0 };
-		int a[3];
-		for (int q = 0; q < 3; q++) {
-			const double j = (l->M[4 * q] * x[0] + l->M[4 * q + 1] * x[1] + l->M[4 * q + 2] * x[2] + l->M[4 * q + 3]) / l->spacing[q];
-			const double f = floor(j);
-			a[q] = (int)f;
-			t[q] = j - f;
-			xs[3 * k + q] = x[q];
+		const double p0 = j0[0] + k * djk[0], p1 = j0[1] + k * djk[1], p2 = j0[2] + k * djk[2];
+		const double f0 = floor(p0), f1 = floor(p1), f2 = floor(p2);
+		const int a0 = (int)f0, a1 = (int)f1, a2 = (int)f2;
+		const double t0 = p0 - f0, t1 = p1 - f1, t2 = p2 - f2;
+		if (a0 >= 0 && a0 < vd0 - 1 && a1 >= 0 && a1 < vd1 - 1 && a2 >= 0 && a2 < vd2 - 1) {
+			const float *p = vol + (size_t)a0 * s0 + (size_t)a1 * s1 + (size_t)a2;
+			const double v000 = p[0], v001 = p[1], v010 = p[s1], v011 = p[s1 + 1];
+			const double v100 = p[s0], v101 = p[s0 + 1], v110 = p[s0 + s1], v111 = p[s0 + s1 + 1];
+			const double d00 = v001 - v000, d01 = v011 - v010, d10 = v101 - v100, d11 = v111 - v110;
+			const double c00 = v000 + t2 * d00, c01 = v010 + t2 * d01, c10 = v100 + t2 * d10, c11 = v110 + t2 * d11;
+			const double c0 = c00 + t1 * (c01 - c00), c1 = c10 + t1 * (c11 - c10);
+			const double u0 = 1.0 - t0, u1 = 1.0 - t1;
+			b[k] = (float)(c0 + t0 * (c1 - c0));
+			dj[3 * k]     = c1 - c0;
+			dj[3 * k + 1] = u0 * (c01 - c00) + t0 * (c11 - c10);
+			dj[3 * k + 2] = u0 * (u1 * d00 + t1 * d01) + t0 * (u1 * d10 + t1 * d11);
+		} else {
+			double val = 0, g[3] = { 0, 0, 0 };
+			const int a[3] = { a0, a1, a2 };
+			const double t[3] = { t0, t1, t2 };
+			for (int c = 0; c < 8; c++) {
+				const int c0 = c >> 2, c1 = c >> 1 & 1, c2 = c & 1, i0 = a[0] + c0, i1 = a[1] + c1, i2 = a[2] + c2;
+				if (i0 < 0 || i0 >= vd0 || i1 < 0 || i1 >= vd1 || i2 < 0 || i2 >= vd2) continue;
+				const double w0 = c0 ? t[0] : 1 - t[0], w1 = c1 ? t[1] : 1 - t[1], w2 = c2 ? t[2] : 1 - t[2];
+				const double v = (double)vol[(size_t)i0 * s0 + (size_t)i1 * s1 + (size_t)i2];
+				val += w0 * w1 * w2 * v;
+				g[0] += c0 ? w1 * w2 * v : -w1 * w2 * v;
+				g[1] += c1 ? w0 * w2 * v : -w0 * w2 * v;
+				g[2] += c2 ? w0 * w1 * v : -w0 * w1 * v;
+			}
+			b[k] = (float)val;
+			dj[3 * k] = g[0]; dj[3 * k + 1] = g[1]; dj[3 * k + 2] = g[2];
 		}
-		for (int c = 0; c < 8; c++) {
-			const int c0 = c >> 2, c1 = c >> 1 & 1, c2 = c & 1, i0 = a[0] + c0, i1 = a[1] + c1, i2 = a[2] + c2;
-			if (i0 < 0 || i0 >= vd[0] || i1 < 0 || i1 >= vd[1] || i2 < 0 || i2 >= vd[2]) continue;
-			const double w0 = c0 ? t[0] : 1 - t[0], w1 = c1 ? t[1] : 1 - t[1], w2 = c2 ? t[2] : 1 - t[2];
-			const double v = (double)l->vol[((size_t)i0 * (size_t)vd[1] + (size_t)i1) * (size_t)vd[2] + (size_t)i2];
-			val += w0 * w1 * w2 * v;
-			g[0] += c0 ? w1 * w2 * v : -w1 * w2 * v;
-			g[1] += c1 ? w0 * w2 * v : -w0 * w2 * v;
-			g[2] += c2 ? w0 * w1 * v : -w0 * w1 * v;
-		}
-		b[k] = (float)val;
-		for (int q = 0; q < 3; q++) dj[3 * k + q] = g[q];
 	}
 }
 
 // Back through the PE- line: mapped edges, cumulative sum, interpolation, map.
-static void motion_grad(const level *l, const float *b, const double *dj, const double *xs, const float *gcm, const float *w,
+static void motion_grad(const level *l, size_t line, const float *b, const double *dj, const float *gcm, const float *w,
                         const int *il, double *restrict gc, double *restrict gm) {
 	const int n = l->d[2];
+	const double x0 = (double)(line / (size_t)l->d[1]) * l->lstep[0] + l->origin[0];
+	const double x1 = (double)(line % (size_t)l->d[1]) * l->lstep[1] + l->origin[1];
+	const double z0 = l->origin[2], dz = l->lstep[2];
+	const double invs[3] = { 1.0 / l->spacing[0], 1.0 / l->spacing[1], 1.0 / l->spacing[2] };
 	memset(gc, 0, sizeof(double) * (size_t)(n + 1));
-	memset(gm, 0, sizeof(double) * 12);
 	for (int e = 0; e <= n; e++) {
 		gc[il[e]] -= (double)gcm[e] * (1 - (double)w[e]);
 		gc[il[e] + 1] -= (double)gcm[e] * (double)w[e];
 	}
-	double acc = 0;
+	double acc = 0, s0 = 0, s1 = 0, s2 = 0, sz0 = 0, sz1 = 0, sz2 = 0;
 	for (int k = n - 1; k >= 0; k--) {
 		acc += gc[k + 1];
 		if (b[k] < 0) continue;
-		for (int q = 0; q < 3; q++) {
-			const double gb = acc * dj[3 * k + q] / l->spacing[q];
-			for (int r = 0; r < 3; r++) gm[4 * q + r] += gb * xs[3 * k + r];
-			gm[4 * q + 3] += gb;
-		}
+		const double x2 = k * dz + z0;
+		const double gb0 = acc * dj[3 * k] * invs[0];
+		const double gb1 = acc * dj[3 * k + 1] * invs[1];
+		const double gb2 = acc * dj[3 * k + 2] * invs[2];
+		s0 += gb0; sz0 += gb0 * x2;
+		s1 += gb1; sz1 += gb1 * x2;
+		s2 += gb2; sz2 += gb2 * x2;
 	}
+	gm[0] = s0 * x0; gm[1] = s0 * x1; gm[2] = sz0; gm[3] = s0;
+	gm[4] = s1 * x0; gm[5] = s1 * x1; gm[6] = sz1; gm[7] = s1;
+	gm[8] = s2 * x0; gm[9] = s2 * x1; gm[10] = sz2; gm[11] = s2;
 }
 
 static size_t grad_ws(int n) {
 	const size_t m = (size_t)n + 1;
-	return m * (7 * sizeof(double) + (LINE_WS + 3) * sizeof(float) + sizeof(int));
+	return m * (4 * sizeof(double) + (LINE_WS + 3) * sizeof(float) + sizeof(int));
 }
 static void grad_task(size_t i0, size_t i1, void *arg, void *wsv) {
 	const level *l = (const level *)arg;
 	const int n = l->d[2];
 	const size_t N = (size_t)n, m = N + 1;
-	double *dj = (double *)wsv, *xs = dj + 3 * m, *gc = xs + 3 * m;
+	double *dj = (double *)wsv, *gc = dj + 3 * m;
 	float *ws = (float *)(gc + m), *g = ws + LINE_WS * m, *b = g + m, *cdf = b + m;
 	int *il = (int *)(cdf + m);
 	for (size_t i = i0; i < i1; i++) {
 		const float *cb = l->cb ? l->cb + i * m : cdf;
 		if (!l->cb) {
-			moved_line(l, i, b, dj, xs);
+			moved_line(l, i, b, dj);
 			cdf_line_f(b, n, cdf);
 		}
 		l->ssd[i] = line_ssd(l->ca + i * m, cb, l->u + i * N, g, n, l->g0, ws, il);
-		if (!l->cb) motion_grad(l, b, dj, xs, ws + 2 * m, ws + 5 * m, il, gc, l->motion + 12 * i);
+		if (!l->cb) motion_grad(l, i, b, dj, ws + 2 * m, ws + 5 * m, il, gc, l->motion + 12 * i);
 		float *restrict acc = l->acc + i * N;
 		const float mom = l->momentum;
 		for (int k = 0; k < n; k++) acc[k] = mom * acc[k] + g[k];
 	}
 }
-
-static void max_task(size_t i0, size_t i1, void *arg, void *ws) {
+#ifdef SC_AVX2
+SC_AVX2_FN static void grad_task_avx2(size_t i0, size_t i1, void *arg, void *wsv) {
 	const level *l = (const level *)arg;
-	const size_t n = (size_t)l->d[2];
-	(void)ws;
+	const int n = l->d[2];
+	const size_t N = (size_t)n, m = N + 1;
+	double *dj = (double *)wsv, *gc = dj + 3 * m;
+	float *ws = (float *)(gc + m), *g = ws + LINE_WS * m, *b = g + m, *cdf = b + m;
+	int *il = (int *)(cdf + m);
+	const float mom = l->momentum;
+	const __m256 vmom = _mm256_set1_ps(mom);
+	if (l->cb) {
+		for (size_t i = i0; i < i1; i++) {
+			l->ssd[i] = line_ssd_avx2_core(l->ca + i * m, l->cb + i * m, l->u + i * N, g, n, l->g0, ws, il, 0);
+			float *restrict acc = l->acc + i * N;
+			int k = 0;
+			for (; k + 8 <= n; k += 8)
+				_mm256_storeu_ps(acc + k, _mm256_add_ps(_mm256_mul_ps(vmom, _mm256_loadu_ps(acc + k)), _mm256_loadu_ps(g + k)));
+			for (; k < n; k++) acc[k] = mom * acc[k] + g[k];
+		}
+		return;
+	}
 	for (size_t i = i0; i < i1; i++) {
-		const float *s = l->step + i * n;
-		v4f v = { 0 };
-		size_t k = 0;
-		for (; k + 4 <= n; k += 4) { const v4f x = v4_abs(v4_load(s + k)); v = v4_pick(x > v, x, v); }
-		float m = 0;
-		for (int q = 0; q < 4; q++) m = v[q] > m ? v[q] : m;
-		for (; k < n; k++) m = fabsf(s[k]) > m ? fabsf(s[k]) : m;
-		l->ssd[i] = (double)m;
+		moved_line(l, i, b, dj);
+		cdf_line_f(b, n, cdf);
+		l->ssd[i] = line_ssd_avx2_core(l->ca + i * m, cdf, l->u + i * N, g, n, l->g0, ws, il, 1);
+		motion_grad(l, i, b, dj, ws + 2 * m, ws + 5 * m, il, gc, l->motion + 12 * i);
+		float *restrict acc = l->acc + i * N;
+		int k = 0;
+		for (; k + 8 <= n; k += 8)
+			_mm256_storeu_ps(acc + k, _mm256_add_ps(_mm256_mul_ps(vmom, _mm256_loadu_ps(acc + k)), _mm256_loadu_ps(g + k)));
+		for (; k < n; k++) acc[k] = mom * acc[k] + g[k];
 	}
 }
+#endif
+
 static void update_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const level *l = (const level *)arg;
 	const size_t n = (size_t)l->d[2];
 	(void)ws;
 	for (size_t k = i0 * n; k < i1 * n; k++) l->u[k] -= l->step[k] * l->scale;
 }
+#ifdef SC_AVX2
+SC_AVX2_FN static void update_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const level *l = (const level *)arg;
+	const size_t n = (size_t)l->d[2], end = i1 * n;
+	const float sc = l->scale;
+	const __m256 vsc = _mm256_set1_ps(sc);
+	float *restrict u = l->u;
+	const float *step = l->step;
+	(void)ws;
+	size_t k = i0 * n;
+	for (; k + 8 <= end; k += 8)
+		_mm256_storeu_ps(u + k, _mm256_sub_ps(_mm256_loadu_ps(u + k), _mm256_mul_ps(_mm256_loadu_ps(step + k), vsc)));
+	for (; k < end; k++) u[k] -= step[k] * sc;
+}
+#endif
 
 static inline float flux(float d, float inv) {
 	const float t = d * inv;
@@ -248,6 +474,38 @@ static void denoise_task(size_t i0, size_t i1, void *arg, void *ws) {
 			o[k] = u[k] + 0.2f * (flux(up[k] - u[k], inv) - flux(u[k] - dn[k], inv) + flux(rt[k] - u[k], inv) - flux(u[k] - lf[k], inv));
 	}
 }
+#ifdef SC_AVX2
+SC_AVX2_FN static inline __m256 flux_avx2(__m256 d, __m256 inv, __m256 one) {
+	const __m256 t = _mm256_mul_ps(d, inv);
+	return _mm256_div_ps(d, _mm256_sqrt_ps(_mm256_add_ps(one, _mm256_mul_ps(t, t))));
+}
+SC_AVX2_FN static void denoise_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const level *l = (const level *)arg;
+	const int n = l->d[2], d0 = l->d[0], d1 = l->d[1];
+	const float inv = 1.0f / l->delta;
+	const __m256 vinv = _mm256_set1_ps(inv), v02 = _mm256_set1_ps(0.2f), one = _mm256_set1_ps(1.0f);
+	(void)ws;
+	for (size_t q = i0; q < i1; q++) {
+		const int i = (int)(q / (size_t)d1), j = (int)(q % (size_t)d1);
+		const float *u = l->in + q * (size_t)n;
+		const float *up = i < d0 - 1 ? u + (size_t)d1 * (size_t)n : u, *dn = i ? u - (size_t)d1 * (size_t)n : u;
+		const float *rt = j < d1 - 1 ? u + n : u, *lf = j ? u - n : u;
+		float *restrict o = l->out + q * (size_t)n;
+		int k = 0;
+		for (; k + 8 <= n; k += 8) {
+			const __m256 vu = _mm256_loadu_ps(u + k);
+			const __m256 f0 = flux_avx2(_mm256_sub_ps(_mm256_loadu_ps(up + k), vu), vinv, one);
+			const __m256 f1 = flux_avx2(_mm256_sub_ps(vu, _mm256_loadu_ps(dn + k)), vinv, one);
+			const __m256 f2 = flux_avx2(_mm256_sub_ps(_mm256_loadu_ps(rt + k), vu), vinv, one);
+			const __m256 f3 = flux_avx2(_mm256_sub_ps(vu, _mm256_loadu_ps(lf + k)), vinv, one);
+			const __m256 div = _mm256_sub_ps(_mm256_add_ps(_mm256_sub_ps(f0, f1), f2), f3);
+			_mm256_storeu_ps(o + k, _mm256_add_ps(vu, _mm256_mul_ps(v02, div)));
+		}
+		for (; k < n; k++)
+			o[k] = u[k] + 0.2f * (flux(up[k] - u[k], inv) - flux(u[k] - dn[k], inv) + flux(rt[k] - u[k], inv) - flux(u[k] - lf[k], inv));
+	}
+}
+#endif
 
 // ---------------------------------------------------------------- rigid motion
 
@@ -294,6 +552,24 @@ static int run_level(const sc_geom *g, level *l, const sc_level *s, const sc_flu
 	memset(l->acc, 0, nv * sizeof(float));
 	double best = INFINITY, ssd = 0;
 	int since = 0, it = 0;
+	const sc_task grad_fn =
+#ifdef SC_AVX2
+		sc_avx2() ? grad_task_avx2 : grad_task;
+#else
+		grad_task;
+#endif
+	const sc_task upd_fn =
+#ifdef SC_AVX2
+		sc_avx2() ? update_task_avx2 : update_task;
+#else
+		update_task;
+#endif
+	const sc_task den_fn =
+#ifdef SC_AVX2
+		sc_avx2() ? denoise_task_avx2 : denoise_task;
+#else
+		denoise_task;
+#endif
 	while (it < s->steps * o->max_scale) {
 		double A[16], dR[3][9];
 		if (rg) {
@@ -303,7 +579,7 @@ static int run_level(const sc_geom *g, level *l, const sc_level *s, const sc_flu
 				l->M[4 * i + 3] = A[4 * g->ax[i] + 3];
 			}
 		}
-		if (!sc_parallel(p, nl, grad_task, l, grad_ws(l->d[2]))) return 0;
+		if (!sc_parallel(p, nl, grad_fn, l, grad_ws(l->d[2]))) return 0;
 		ssd = 0;
 		for (size_t i = 0; i < nl; i++) ssd += l->ssd[i];
 		ssd /= den;
@@ -314,18 +590,16 @@ static int run_level(const sc_geom *g, level *l, const sc_level *s, const sc_flu
 					G[4 * g->ax[q / 4] + (q % 4 < 3 ? g->ax[q % 4] : 3)] += l->motion[12 * i + (size_t)q];
 			rigid_step(g, rg, G, dR);
 		}
-		if (!sc_gauss_into_f(l->acc, l->step, tmp, l->d, sig, g->pos, SC_NEAREST, p)) return 0;
-		sc_parallel(p, nl, max_task, l, 0);
 		double top = 0;
-		for (size_t i = 0; i < nl; i++) top = sc_max(top, l->ssd[i]);
+		if (!sc_gauss_into_max_f(l->acc, l->step, tmp, l->d, sig, g->pos, SC_NEAREST, p, &top)) return 0;
 		l->scale = top > 1e-12 ? (float)s->max_step / (float)top : 1.0f;
-		sc_parallel(p, nl, update_task, l, 0);
+		sc_parallel(p, nl, upd_fn, l, 0);
 		it++;
 		if (it % DENOISE_EVERY == 0)
 			for (int k = 0; k < DENOISE_ITERS; k++) { // an even count, so u ends where it began
 				l->in = k % 2 ? tmp : l->u;
 				l->out = k % 2 ? l->u : tmp;
-				sc_parallel(p, nl, denoise_task, l, 0);
+				sc_parallel(p, nl, den_fn, l, 0);
 			}
 		if (ssd < best * (1.0 - TOL)) { best = ssd; since = 0; }
 		else if (++since >= o->patience) break;
@@ -377,7 +651,7 @@ sc_status sc_fluid(const sc_geom *g, const double *a, const double *b, double *f
 				ok = sc_gauss_f(vol, tmp, g->d, full, g->pos, SC_NEAREST, p);
 				continue;
 			}
-			sc_block_mean_f(src[q], g->d, s->ss, lu);
+			sc_block_mean_f(src[q], g->d, s->ss, lu, p);
 			ok = sc_gauss_f(lu, tmp, l.d, sig, g->pos, SC_NEAREST, p);
 			if (q == 2) break;
 			l.in = lu;

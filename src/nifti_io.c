@@ -209,6 +209,7 @@ static NIIFILE nii_open(const char *path, const char *mode, int use_gz)
       }
       f->zfptr = gzopen(path, mode);
       if (!f->zfptr) { free(f); return NULL; }
+      if (mode && mode[0] == 'r') gzbuffer(f->zfptr, 131072);
       return f;
    }
 #else
@@ -1453,6 +1454,7 @@ static nifti_image *nifti_convert_n1hdr2nim(nifti_1_header nhdr, const char *fna
    if (doswap) swap_nifti_header(&nhdr, ni_ver);
 
    if (nhdr.datatype == DT_BINARY || nhdr.datatype == DT_UNKNOWN) { free(nim); return NULL; }
+   if (nhdr.dim[0] < 1 || nhdr.dim[0] > 7) { free(nim); return NULL; }
    if (nhdr.dim[1] <= 0) { free(nim); return NULL; }
    for (ii = 2; ii <= nhdr.dim[0]; ii++) if (nhdr.dim[ii] <= 0) nhdr.dim[ii] = 1;
    for (ii = nhdr.dim[0]+1; ii <= 7; ii++) if (nhdr.dim[ii] != 1 && nhdr.dim[ii] != 0) nhdr.dim[ii] = 1;
@@ -1466,7 +1468,6 @@ static nifti_image *nifti_convert_n1hdr2nim(nifti_1_header nhdr, const char *fna
    ii = nifti_short_order();
    nim->byteorder = doswap ? REVERSE_ORDER(ii) : ii;
 
-   if (nhdr.dim[0] < 1 || nhdr.dim[0] > 7) { free(nim); return NULL; }
    nim->ndim=nim->dim[0]=nhdr.dim[0];
    nim->nx=nim->dim[1]=nhdr.dim[1]; nim->ny=nim->dim[2]=nhdr.dim[2];
    nim->nz=nim->dim[3]=nhdr.dim[3]; nim->nt=nim->dim[4]=nhdr.dim[4];
@@ -1568,6 +1569,7 @@ static nifti_image *nifti_convert_n2hdr2nim(nifti_2_header nhdr, const char *fna
    if (doswap) swap_nifti_header(&nhdr, 2);
 
    if (nhdr.datatype == DT_BINARY || nhdr.datatype == DT_UNKNOWN) { free(nim); return NULL; }
+   if (nhdr.dim[0] < 1 || nhdr.dim[0] > 7) { free(nim); return NULL; }
    if (nhdr.dim[1] <= 0) { free(nim); return NULL; }
    for (ii = 2; ii <= nhdr.dim[0]; ii++) if (nhdr.dim[ii] <= 0) nhdr.dim[ii] = 1;
    for (ii = nhdr.dim[0]+1; ii <= 7; ii++) if (nhdr.dim[ii] != 1 && nhdr.dim[ii] != 0) nhdr.dim[ii] = 1;
@@ -1579,7 +1581,6 @@ static nifti_image *nifti_convert_n2hdr2nim(nifti_2_header nhdr, const char *fna
    ii = nifti_short_order();
    nim->byteorder = doswap ? REVERSE_ORDER(ii) : ii;
 
-   if (nhdr.dim[0] < 1 || nhdr.dim[0] > 7) { free(nim); return NULL; }
    nim->ndim=nim->dim[0]=nhdr.dim[0];
    nim->nx=nim->dim[1]=nhdr.dim[1]; nim->ny=nim->dim[2]=nhdr.dim[2];
    nim->nz=nim->dim[3]=nhdr.dim[3]; nim->nt=nim->dim[4]=nhdr.dim[4];

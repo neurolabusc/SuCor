@@ -2,6 +2,7 @@
 // volume is registered to its prediction from the others (Gaussian process in
 // q-space), and the raw data are interpolated once.
 #include <float.h>
+#include <limits.h>
 #if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
 #include <arm_neon.h>
 #ifdef __APPLE__
@@ -90,47 +91,38 @@ static void gemm_sme_f32(const float *restrict Wt, const float *restrict S, floa
 }
 #endif
 
-static void gemm_f32(const float *restrict Wt, const float *restrict S, float *restrict Y, size_t M, size_t N, size_t Kdim) {
-#ifdef SC_HAVE_SME
-	if (sc_cpu_has_sme()) { gemm_sme_f32(Wt, S, Y, M, N, Kdim); return; }
-#endif
-	for (size_t i = 0; i < M; i += 4) {
-		const size_t im = M - i < 4 ? M - i : 4;
-		for (size_t j = 0; j < N; j += 8) {
-			v4f c00 = { 0 }, c01 = { 0 };
-			v4f c10 = { 0 }, c11 = { 0 };
-			v4f c20 = { 0 }, c21 = { 0 };
-			v4f c30 = { 0 }, c31 = { 0 };
-			for (size_t k = 0; k < Kdim; k++) {
-				const float *wk = Wt + k * M + i;
-				const v4f s0 = v4_load(S + k * N + j);
-				const v4f s1 = v4_load(S + k * N + j + 4);
-				c00 = v4_fma(c00, s0, v4_set(wk[0])); c01 = v4_fma(c01, s1, v4_set(wk[0]));
-				if (im > 1) { c10 = v4_fma(c10, s0, v4_set(wk[1])); c11 = v4_fma(c11, s1, v4_set(wk[1])); }
-				if (im > 2) { c20 = v4_fma(c20, s0, v4_set(wk[2])); c21 = v4_fma(c21, s1, v4_set(wk[2])); }
-				if (im > 3) { c30 = v4_fma(c30, s0, v4_set(wk[3])); c31 = v4_fma(c31, s1, v4_set(wk[3])); }
-			}
-			v4_store(Y + (i + 0) * N + j, c00); v4_store(Y + (i + 0) * N + j + 4, c01);
-			if (im > 1) { v4_store(Y + (i + 1) * N + j, c10); v4_store(Y + (i + 1) * N + j + 4, c11); }
-			if (im > 2) { v4_store(Y + (i + 2) * N + j, c20); v4_store(Y + (i + 2) * N + j + 4, c21); }
-			if (im > 3) { v4_store(Y + (i + 3) * N + j, c30); v4_store(Y + (i + 3) * N + j + 4, c31); }
-		}
-	}
-}
-
 // ---------------------------------------------------------------- prediction
 
 typedef struct { const double *G, *b, *dot; int n; double *A, *inv; } gp; // dot: cosines, < 0 without a direction
 
 static void gp_kernel(const gp *p, const double h[4], double *A) {
 	const int n = p->n;
-	for (int i = 0; i < n; i++)
-		for (int j = 0; j < n; j++) {
-			const double c = p->dot[i * n + j], db = (p->b[i] - p->b[j]) / sc_max(h[1], 1e-6);
-			// c: -1 for a volume with and one without a direction, -2 for two without
-			const double ang = c >= 0 ? exp(-0.5 * (1 - c * c) / (h[0] * h[0])) : c < -1.5;
-			A[i * n + j] = (1 - h[3] + h[3] * ang) * exp(-0.5 * db * db) + (i == j ? h[2] : 0);
+	const double inv_h0_2 = -0.5 / (h[0] * h[0]), inv_h1 = 1.0 / sc_max(h[1], 1e-6);
+	const double base = 1.0 - h[3], mix = h[3], noise = h[2];
+	for (int i = 0; i < n; i++) {
+		const double bi = p->b[i];
+		const double *di = p->dot + (size_t)i * (size_t)n;
+		double *Ai = A + (size_t)i * (size_t)n;
+		double prev_bj = bi, prev_eb = 1.0;
+		for (int j = 0; j < i; j++) {
+			const double c = di[j], bj = p->b[j];
+			double eb;
+			if (bj == bi) eb = 1.0;
+			else if (bj == prev_bj) eb = prev_eb;
+			else {
+				const double db = (bi - bj) * inv_h1;
+				eb = prev_eb = exp(-0.5 * db * db);
+				prev_bj = bj;
+			}
+			const double ang = c >= 0 ? exp(inv_h0_2 * (1 - c * c)) : c < -1.5;
+			const double v = (base + mix * ang) * eb;
+			Ai[j] = v;
+			A[(size_t)j * (size_t)n + (size_t)i] = v;
 		}
+		const double c = di[i];
+		const double ang = c >= 0 ? exp(inv_h0_2 * (1 - c * c)) : c < -1.5;
+		Ai[i] = (base + mix * ang) + noise;
+	}
 }
 
 static void gp_params(const double x[4], double h[4]) {
@@ -330,7 +322,13 @@ static void gp_fit(const gp *p, const double lo[NP], const double hi[NP], point 
 	}
 }
 
+// The GP kernels use signed matrix indices and three dense double matrices.
+static int gp_size_ok(int n) {
+	return n > 0 && n <= INT_MAX / n && (size_t)n <= SIZE_MAX / sizeof(double) / 3 / (size_t)n;
+}
+
 int sc_gp_weights(const double *G, const double *bvals, const double *bvecs, int n, double h[4], double *W) {
+	if (!gp_size_ok(n)) return 0;
 	const size_t nn = (size_t)n * (size_t)n;
 	double *buf = SC_NEW(double, 3 * nn);
 	if (!buf) return 0;
@@ -399,22 +397,6 @@ static track track_start(double x, double dx, int m, int d, int lead) {
 	return (track){ v4_set((float)(x - base)), v4_set((float)(dx - lead)), v4_set((float)-base), v4_set((float)(d - 1 - base)),
 	                v4_set((float)(end - base)), base, lead, least > 1e-3 && sc_max(x, last) < d - 1 - 1e-3 }; // rounding to float must not leave the grid
 }
-// Cells, relative to base + lead * q, and weights of four voxels. shift: added to the position.
-static inline v4f track_clamped(const track *t, v4f q, v4f shift, v4i *c) {
-	const v4f run = t->lead ? q : v4_set(0);
-	const v4f x = v4_clamp(v4_fma(t->x, t->dx, q) + shift, t->lo - run, t->hi - run);
-	v4i i = v4_floor(x);
-	i += (v4i)(v4_float(i) > t->top - run); // on the last sample: the end of the cell before
-	*c = i;
-	return x - v4_float(i);
-}
-static inline v4f track_cells(const track *t, v4f q, v4i *c) {
-	if (!t->inside) return track_clamped(t, q, v4_set(0), c);
-	const v4f x = v4_fma(t->x, t->dx, q);
-	*c = v4_floor(x);
-	return x - v4_float(*c);
-}
-
 typedef struct { const double *g2w, *w2g, *A, *q, *e, *c; } rigid_map;
 
 // World offsets from the center before and after the motion, and where the voxel lands.
@@ -438,135 +420,101 @@ typedef struct { int i, j, n; } rigid_line; // a line with n voxels above the th
 
 #define NJ 11 // Jacobian of nine parameters, moved image, fixed image
 
-// One Gauss-Newton step: rotation, translation, and a displacement along PE
-// that is linear in position; the intensity scale is fitted alongside.
-static void rigid_equations(const float *mov, const float *fix, const int d[3], const rigid_line *lines, int nlines, const float *active,
-                            const rigid_map *map, double N[81], double rhs[9]) {
-	const double *w2g = map->w2g, *A = map->A, *q = map->q, *e = map->e;
-	const float jac = (float)(1 + q[0] * e[0] + q[1] * e[1] + q[2] * e[2]), ef[3] = { (float)e[0], (float)e[1], (float)e[2] };
-	const size_t s1 = (size_t)d[2], s0 = (size_t)d[1] * s1;
-	const size_t up0 = d[0] > 1 ? 4 * s0 : 0, up1 = d[1] > 1 ? 4 * s1 : 0, up2 = d[2] > 1 ? 4 : 0;
-	const v4i n0 = { (int)s0, (int)s0, (int)s0, (int)s0 }, n1 = { d[2], d[2], d[2], d[2] };
-	float Re[3], W[9];
-	double S[NJ + 1][NJ + 1] = { { 0 } };
-	for (int a = 0; a < 3; a++) {
-		Re[a] = (float)(A[4 * a] * e[0] + A[4 * a + 1] * e[1] + A[4 * a + 2] * e[2]);
-		for (int b = 0; b < 3; b++) W[3 * a + b] = (float)w2g[4 * a + b]; // voxel to world gradient
-	}
-	for (int l = 0; l < nlines; active += lines[l++].n) {
-		const int i = lines[l].i, j = lines[l].j;
-		const float *row = fix + ((size_t)i * (size_t)d[1] + (size_t)j) * s1;
-		// all positions are linear in k
-		double r0[3], rp[3], v[3], end[3][3], dv[3];
-		float p[12];
-		const double per = 1.0 / (d[2] > 1 ? d[2] - 1 : 1);
-		rigid_at(map, i, j, 0, r0, rp, v);
-		rigid_at(map, i, j, d[2] - 1, end[0], end[1], end[2]);
-		for (int a = 0; a < 3; a++) {
-			dv[a] = (end[2][a] - v[a]) * per;
-			p[a] = (float)r0[a]; p[3 + a] = (float)((end[0][a] - r0[a]) * per);
-			p[6 + a] = (float)rp[a]; p[9 + a] = (float)((end[1][a] - rp[a]) * per);
-		}
-		double k0 = 0, k1 = d[2] - 1; // between them voxels land well inside the volume
-		for (int a = 0; a < 3; a++) {
-			const double x0 = (1e-6 - v[a]) / dv[a], x1 = (d[a] - 1 - 1e-6 - v[a]) / dv[a];
-			if (fabs(dv[a]) > 1e-9) { k0 = sc_max(k0, sc_min(x0, x1) + 1e-6); k1 = sc_min(k1, sc_max(x0, x1) - 1e-6); }
-			else if (v[a] < 1e-6 || v[a] > d[a] - 1 - 1e-6) k1 = -1;
-		}
-		track at_x[3];
-		for (int a = 0; a < 3; a++) at_x[a] = track_start(v[a], dv[a], d[2], d[a], a == 2);
-		const float *corner = mov + 4 * ((size_t)at_x[0].base * s0 + (size_t)at_x[1].base * s1 + (size_t)at_x[2].base);
-		const float *near[4] = { corner, corner + up1, corner + up0, corner + up0 + up1 };
-		for (int from = 0; from < lines[l].n; from += RUN) {
-			float at[RUN], M[RUN][4], J[NJ + 1][RUN];
-			int m = 0;
-			for (int n = from; n < lines[l].n && n < from + RUN; n++) {
-				const int k = (int)active[n];
-				if (k < k0 || k > k1) {
-					// The last bit decides which voxels on the border count: only the full expression will do.
-					double r[3], x[3];
-					rigid_at(map, i, j, k, r, r, x);
-					if (x[0] < 0 || x[0] > d[0] - 1 || x[1] < 0 || x[1] > d[1] - 1 || x[2] < 0 || x[2] > d[2] - 1) continue;
-				}
-				J[10][m] = row[k];
-				at[m++] = (float)k;
-			}
-			if (!m) continue;
-			const int voxels = m;
-			for (; m % 4; m++) { at[m] = at[m - 1]; J[10][m] = 0; }
-			for (int n = 0; n < m; n += 4) {
-				const v4f run = v4_load(at + n), one = v4_set(1);
-				v4i c0, c1, c2;
-				const v4f wx = track_cells(&at_x[0], run, &c0), wy = track_cells(&at_x[1], run, &c1), wz = track_cells(&at_x[2], run, &c2);
-				const v4f xy = wx * wy, w[4] = { one - wx - wy + xy, wy - xy, wx - xy, xy };
-				const v4i cell = c0 * n0 + c1 * n1 + c2 + __builtin_convertvector(run, v4i);
-				v4f lo[4], hi[4];
-				for (int r = 0; r < 4; r++) { hi[r] = w[r] * wz; lo[r] = w[r] - hi[r]; }
-				for (int h = 0; h < 4; h++) {
-					v4f o = v4_set(0);
-					for (int r = 0; r < 4; r++) {
-						const float *f = near[r] + 4 * (ptrdiff_t)cell[h];
-						o = v4_fma(v4_fma(o, v4_load(f), v4_set(lo[r][h])), v4_load(f + up2), v4_set(hi[r][h]));
-					}
-					v4_store(M[n + h], o);
-				}
-			}
-			for (int n = voxels; n < m; n++) memset(M[n], 0, sizeof(M[n]));
-			for (int n = 0; n < m; n++) {
-				const float t = at[n], u = M[n][0], g0 = M[n][1], g1 = M[n][2], g2 = M[n][3];
-				const float a0 = p[0] + p[3] * t, a1 = p[1] + p[4] * t, a2 = p[2] + p[5] * t;
-				const float b0 = p[6] + p[9] * t, b1 = p[7] + p[10] * t, b2 = p[8] + p[11] * t;
-				const float x = jac * (g0 * W[0] + g1 * W[3] + g2 * W[6]);
-				const float y = jac * (g0 * W[1] + g1 * W[4] + g2 * W[7]);
-				const float z = jac * (g0 * W[2] + g1 * W[5] + g2 * W[8]);
-				const float gd = x * Re[0] + y * Re[1] + z * Re[2];
-				J[0][n] = b1 * z - b2 * y;
-				J[1][n] = b2 * x - b0 * z;
-				J[2][n] = b0 * y - b1 * x;
-				J[3][n] = x;
-				J[4][n] = y;
-				J[5][n] = z;
-				J[6][n] = gd * a0 + u * ef[0];
-				J[7][n] = gd * a1 + u * ef[1];
-				J[8][n] = gd * a2 + u * ef[2];
-				J[9][n] = jac * u;
-				J[11][n] = 0;
-			}
-			// blocks of 2 x 4 pairs stay in registers; the last ones hold a few that are not needed
-			for (int a = 0; a < NJ - 1; a += 2)
-				for (int b = a & ~3; b < NJ; b += 4) {
-					v4f p0[4] = { { 0 } }, p1[4] = { { 0 } };
-					for (int n = 0; n < m; n += 4) {
-						const v4f y0 = v4_load(&J[a][n]), y1 = v4_load(&J[a + 1][n]);
-						for (int h = 0; h < 4; h++) {
-							const v4f z = v4_load(&J[b + h][n]);
-							p0[h] = v4_fma(p0[h], y0, z);
-							p1[h] = v4_fma(p1[h], y1, z);
-						}
-					}
-					for (int h = 0; h < 4; h++) { S[a][b + h] += v4_sum(p0[h]); S[a + 1][b + h] += v4_sum(p1[h]); }
-				}
-		}
-	}
-	const double scale = S[9][9] > 0 ? S[9][10] / S[9][9] : 1;
-	for (int a = 0; a < 9; a++) {
-		rhs[a] = scale * (S[a][10] - scale * S[a][9]);
-		for (int b = a; b < 9; b++) N[9 * b + a] = N[9 * a + b] = S[a][b] * scale * scale;
-	}
+static inline double eddy_x(const int d[3], int pos, int i) { return (i - d[pos] / 2.0) / (d[pos] / 2.0); }
+
+// Compiled for SSE2/Neon/WASM (4-wide), plus 8-wide AVX2+FMA on x86-64.
+#define KERN(x) x##_base
+#define KATTR
+#include "sc_eddy.inc"
+#undef KERN
+#undef KATTR
+#ifdef SC_AVX2
+#include "sc_eddy_avx2.inc"
+#define PICK(x) (sc_avx2() ? x##_avx2 : x##_base)
+#else
+#define PICK(x) x##_base
+#endif
+
+static void gemm_f32(const float *restrict Wt, const float *restrict S, float *restrict Y, size_t M, size_t N, size_t Kdim) {
+#ifdef SC_HAVE_SME
+	if (sc_cpu_has_sme()) { gemm_sme_f32(Wt, S, Y, M, N, Kdim); return; }
+#endif
+	PICK(gemm)(Wt, S, Y, M, N, Kdim);
 }
+int sc_fit_eddy(const sc_geom *g, const float *acq, const float *pred, double coef[4]) { return PICK(fit_eddy)(g, acq, pred, coef, NULL, NULL, NULL); }
+void sc_joint_resample(const sc_geom *g, const float *raw, const float *fg, const double M[16], const double coef[4], const unsigned char *lines, float *out) {
+	PICK(joint_resample)(g, raw, fg, M, coef, lines, out);
+}
+
+#ifdef SC_AVX2
+SC_AVX2_FN static float build_mov_grad_avx2(const float *ms, const float *fs, const int d[3], const size_t st[3], int step, float *restrict mov) {
+	float top = -INFINITY;
+	const int n2 = d[2];
+	const __m128 vhalf = _mm_set1_ps(0.5f);
+	__m256 vtop = _mm256_set1_ps(-INFINITY);
+	for (int i = 0; i < d[0]; i++)
+		for (int j = 0; j < d[1]; j++) {
+			const size_t at = (size_t)i * st[0] + (size_t)j * st[1];
+			const float *v = ms + at, *f = fs + at;
+			const size_t u0 = i < d[0] - 1 ? st[0] : 0, n0 = i ? st[0] : 0, u1 = j < d[1] - 1 ? st[1] : 0, n1 = j ? st[1] : 0;
+			const float h0 = u0 && n0 ? 0.5f : 1, h1 = u1 && n1 ? 0.5f : 1;
+			const float *vp0 = v + u0, *vn0 = v - n0, *vp1 = v + u1, *vn1 = v - n1;
+			float *restrict o = mov + 4 * at;
+			if (n2 > 0) {
+				o[0] = v[0];
+				o[1] = (vp0[0] - vn0[0]) * h0;
+				o[2] = (vp1[0] - vn1[0]) * h1;
+				o[3] = n2 > 1 ? v[1] - v[0] : 0.0f;
+			}
+			const __m128 vh0 = _mm_set1_ps(h0), vh1 = _mm_set1_ps(h1);
+			int k = 1;
+			for (; k + 4 <= n2 - 1; k += 4) {
+				__m128 c0 = _mm_loadu_ps(v + k);
+				__m128 c1 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(vp0 + k), _mm_loadu_ps(vn0 + k)), vh0);
+				__m128 c2 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(vp1 + k), _mm_loadu_ps(vn1 + k)), vh1);
+				__m128 c3 = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(v + k + 1), _mm_loadu_ps(v + k - 1)), vhalf);
+				_MM_TRANSPOSE4_PS(c0, c1, c2, c3);
+				_mm_storeu_ps(o + 4 * k, c0);
+				_mm_storeu_ps(o + 4 * k + 4, c1);
+				_mm_storeu_ps(o + 4 * k + 8, c2);
+				_mm_storeu_ps(o + 4 * k + 12, c3);
+			}
+			for (; k < n2; k++) {
+				const int up = k < n2 - 1, dn = k > 0;
+				o[4 * k] = v[k];
+				o[4 * k + 1] = (vp0[k] - vn0[k]) * h0;
+				o[4 * k + 2] = (vp1[k] - vn1[k]) * h1;
+				o[4 * k + 3] = (v[k + up] - v[k - dn]) * (up && dn ? 0.5f : 1);
+			}
+			if (i % step == 0 && j % step == 0) {
+				if (step == 1) {
+					int q = 0;
+					for (; q + 8 <= n2; q += 8) vtop = _mm256_max_ps(vtop, _mm256_loadu_ps(f + q));
+					for (; q < n2; q++) top = f[q] > top ? f[q] : top;
+				} else {
+					for (int q = 0; q < n2; q += step) top = f[q] > top ? f[q] : top;
+				}
+			}
+		}
+	float tt[8]; _mm256_storeu_ps(tt, vtop);
+	for (int q = 0; q < 8; q++) top = tt[q] > top ? tt[q] : top;
+	return top;
+}
+#endif
 
 static void identity(double A[16]) { for (int i = 0; i < 16; i++) A[i] = i % 5 == 0; }
 static double norm3(const double *v) { return sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); }
 
 // World transform with moving(A x) ~ fixed(x). d, affine: the volumes' grid,
-// PE last. Returns 0 if memory ran out, and the identity if nothing can be fitted.
-int sc_fit_motion(const sc_geom *g, const float *moving, const float *fixed, const int d[3], const double affine[16], double A[16]) {
+// PE last. buf (7*nv floats) and lines (d0*d1) are optional caller scratch.
+static int fit_motion_ws(const sc_geom *g, const float *moving, const float *fixed, const int d[3], const double affine[16], double A[16],
+                         float *buf_ws, rigid_line *lines_ws) {
 	static const struct { double sigma; int step; } levels[2] = { { 1.5, 2 }, { 0, 1 } };
 	const size_t nv = (size_t)d[0] * (size_t)d[1] * (size_t)d[2], st[3] = { (size_t)d[1] * (size_t)d[2], (size_t)d[2], 1 };
 	double w2g[16], c[3], e[3], shear[3] = { 0, 0, 0 };
-	float *buf = SC_NEW(float, 7 * nv);
-	rigid_line *lines = SC_NEW(rigid_line, st[0] / st[1] * (size_t)d[0]);
-	if (!buf || !lines) { free(buf); free(lines); return 0; }
+	float *buf = buf_ws ? buf_ws : SC_NEW(float, 7 * nv);
+	rigid_line *lines = lines_ws ? lines_ws : SC_NEW(rigid_line, st[0] / st[1] * (size_t)d[0]);
+	if (!buf || !lines) { if (!buf_ws) free(buf); if (!lines_ws) free(lines); return 0; }
 	float *m = buf, *fix = m + nv, *tmp = fix + nv, *mov = tmp + nv;
 	identity(A);
 	int ok = sc_inv4(affine, w2g);
@@ -583,10 +531,19 @@ int sc_fit_motion(const sc_geom *g, const float *moving, const float *fixed, con
 		const float *ms = moving, *fs = fixed;
 		if (levels[l].sigma > 0) {
 			if (!sc_gauss_into_f(moving, m, tmp, d, sig, g->pos, SC_REFLECT, NULL) ||
-			    !sc_gauss_into_f(fixed, fix, tmp, d, sig, g->pos, SC_REFLECT, NULL)) { free(buf); free(lines); return 0; }
+			    !sc_gauss_into_f(fixed, fix, tmp, d, sig, g->pos, SC_REFLECT, NULL)) {
+				if (!buf_ws) free(buf);
+				if (!lines_ws) free(lines);
+				return 0;
+			}
 			ms = m; fs = fix;
 		}
 		float top = -INFINITY;
+#ifdef SC_AVX2
+		if (sc_avx2()) {
+			top = build_mov_grad_avx2(ms, fs, d, st, step, mov);
+		} else
+#endif
 		for (int i = 0; i < d[0]; i++)
 			for (int j = 0; j < d[1]; j++) { // the image and its gradient, one-sided at the edges
 				const size_t at = (size_t)i * st[0] + (size_t)j * st[1];
@@ -616,7 +573,7 @@ int sc_fit_motion(const sc_geom *g, const float *moving, const float *fixed, con
 			}
 		for (int it = 0; it < 20; it++) {
 			double N[81], x[9], R[9], S[16] = { 0 };
-			rigid_equations(mov, fs, d, lines, nlines, tmp, &map, N, x);
+			PICK(rigid_equations)(mov, fs, d, lines, nlines, tmp, &map, N, x);
 			for (int a = 0; a < 9; a++) N[10 * a] *= 1 + 1e-6;
 			if (!(ok = sc_solve(N, x, 9))) break;
 			sc_rotation(x, R, NULL);
@@ -630,213 +587,14 @@ int sc_fit_motion(const sc_geom *g, const float *moving, const float *fixed, con
 			if ((norm3(x) + norm3(x + 6)) * 60 + norm3(x + 3) < 1e-3) break;
 		}
 	}
-	free(buf);
-	free(lines);
+	if (!buf_ws) free(buf);
+	if (!lines_ws) free(lines);
 	if (!ok) identity(A);
 	return 1;
 }
 
-// ---------------------------------------------------------------- eddy field
-
-static inline double eddy_x(const int d[3], int pos, int i) { return (i - d[pos] / 2.0) / (d[pos] / 2.0); }
-
-// Coefficients of the PE displacement that brings acq onto pred: three
-// Gauss-Newton steps over the voxels above 5% of the prediction's maximum.
-// Returns 0 if memory ran out.
-int sc_fit_eddy(const sc_geom *g, const float *acq, const float *pred, double coef[4]) {
-	const int *d = g->d, n = d[2];
-	const size_t m = (size_t)n + 1;
-	float top = 0;
-	size_t count = 0, nused = 0;
-	memset(coef, 0, K * sizeof(double));
-	v4f most = { 0 };
-	for (size_t i = 0; i + 4 <= g->nv; i += 4) { const v4f v = v4_load(pred + i); most = v4_pick(v > most, v, most); }
-	for (int i = 0; i < 4; i++) top = most[i] > top ? most[i] : top;
-	for (size_t i = g->nv & ~(size_t)3; i < g->nv; i++) top = pred[i] > top ? pred[i] : top;
-	const float thr = (float)(0.05 * (double)top);
-	size_t *used = SC_NEW(size_t, g->nline);
-	if (!used) return 0;
-	for (size_t i = 0; i < g->nline; i++) {
-		int c = 0;
-		for (int k = 0; k < n; k++) c += pred[i * (size_t)n + (size_t)k] > thr;
-		if (c) used[nused++] = i;
-		count += (size_t)c;
-	}
-	if (count < K + 1) { free(used); return 1; }
-	// One line of: samples, where the edges land (cell relative to the edge, and fraction), warped image, basis
-	const size_t pad = m + 5;
-	float *line = SC_NEW(float, 4 * pad);
-	int *cell = SC_NEW(int, pad);
-	if (!line || !cell) { free(used); free(line); free(cell); return 0; }
-	float *in = line, *frac = in + pad, *warped = frac + pad + 1, *b3 = warped + pad - 1;
-	const double inv_h2 = 1.0 / (d[2] / 2.0);
-	for (int k = 0; k < n + 3; k++) b3[k] = (float)(-1.0 + k * inv_h2);
-	const v4f vthr = v4_set(thr), half = v4_set(0.5f);
-	for (int it = 0; it < 3; it++) {
-		double N[K * K] = { 0 }, rhs[K] = { 0 }, dc[K];
-		const double step2 = coef[3] * inv_h2;
-		for (size_t l = 0; l < nused; l++) {
-			const size_t i = used[l];
-			const float *p = pred + i * (size_t)n, *raw = acq + i * (size_t)n;
-			const double basis[3] = { 1, eddy_x(d, 0, (int)(i / (size_t)d[1])), eddy_x(d, 1, (int)(i % (size_t)d[1])) };
-			float *samples = it ? in : warped;
-			for (int k = 0; k < n; k++) samples[k] = raw[k] > 0 ? raw[k] : 0;
-			if (it) { // the first step has zero displacement
-				const double base = coef[0] + coef[1] * basis[1] + coef[2] * basis[2] - coef[3];
-				// Displaced edges, counted from 0: e plus the mean displacement of the two voxels; the end
-				// edges copy their neighbor. In single precision relative to e.
-				const v4f v0 = v4_set((float)(base - 0.5 * step2)), v1 = v4_set((float)step2), lo = v4_set(0), hi = v4_set((float)n);
-				for (int e = 0; e <= n; e += 4) {
-					const v4f at = v4_set((float)e) + (v4f){ 0, 1, 2, 3 }, near = n > 2 ? v4_clamp(at, v4_set(1), v4_set((float)(n - 1))) : at * v4_set(0.5f) + v4_set(0.5f);
-					const v4f x = v4_clamp(v4_fma(v0, v1, near), lo - at, hi - at);
-					v4i c = v4_floor(x);
-					c += (v4i)(v4_float(c) > v4_set((float)(n - 1)) - at);
-					memcpy(cell + e, &c, sizeof(c));
-					v4_store(frac + e, x - v4_float(c));
-				}
-				// Each voxel holds what lies between its edges. Taken from the samples there, not as a difference of
-				// cumulative sums: their rounding looks like contrast where the image is flat.
-				for (int k = 0; k < n; k += 4) {
-					const int *c = cell + k;
-					if (k + 4 <= n && c[0] == c[1] && c[0] == c[2] && c[0] == c[3] && c[0] == c[4]) {
-						const float *v = in + k + c[0];
-						v4_store(warped + k, v4_abs(v4_fma(v4_load(v) * (v4_set(1) - v4_load(frac + k)), v4_load(v + 1), v4_load(frac + k + 1))));
-					} else
-						for (int h = k; h < k + 4 && h < n; h++) {
-							const int from = h + cell[h], to = h + 1 + cell[h + 1];
-							float sum = in[from] * (1 - frac[h]) + in[to] * frac[h + 1];
-							for (int q = from + 1; q < to; q++) sum += in[q];
-							for (int q = to; q <= from; q++) sum -= in[q];
-							warped[h] = fabsf(sum);
-						}
-				}
-			}
-			// one-sided differences at the ends: twice the step, since the loop halves it
-			warped[-1] = 2 * warped[0] - warped[1];
-			warped[n] = 2 * warped[n - 1] - warped[n - 2];
-			v4f gg = { 0 }, gb = { 0 }, gbb = { 0 }, gr = { 0 }, grb = { 0 };
-			for (int k = 0; k < n; k += 4) {
-				float tail[4][4] = { { 0 } };
-				const float *pk = p + k, *up = warped + k + 1, *dn = warped + k - 1, *wk = warped + k;
-				if (k + 4 > n) {
-					const size_t left = (size_t)(n - k) * sizeof(float);
-					memcpy(tail[0], pk, left); memcpy(tail[1], up, left); memcpy(tail[2], dn, left); memcpy(tail[3], wk, left);
-					for (int q = n - k; q < 4; q++) tail[0][q] = -INFINITY; // below the threshold
-					pk = tail[0]; up = tail[1]; dn = tail[2]; wk = tail[3];
-				}
-				const v4f pv = v4_load(pk), b = v4_load(b3 + k);
-				v4f gv = (v4_load(up) - v4_load(dn)) * half, res = pv - v4_load(wk);
-				gv = v4_and(pv > vthr, gv);
-				res = v4_and(pv > vthr, res);
-				const v4f g2 = gv * gv, g2b = g2 * b, g1 = gv * res;
-				gg += g2; gb += g2b; gbb = v4_fma(gbb, g2b, b);
-				gr += g1; grb = v4_fma(grb, g1, b);
-			}
-			const double s0 = v4_sum(gg), s1 = v4_sum(gb), r0 = v4_sum(gr);
-			for (int a = 0; a < 3; a++) {
-				rhs[a] += basis[a] * r0;
-				for (int b = a; b < 3; b++) N[K * a + b] += basis[a] * basis[b] * s0;
-				N[K * a + 3] += basis[a] * s1;
-			}
-			rhs[3] += v4_sum(grb);
-			N[15] += v4_sum(gbb);
-		}
-		for (int a = 0; a < K; a++) for (int b = 0; b < a; b++) N[K * a + b] = N[K * b + a];
-		sc_lstsq_sym(N, rhs, K, dc);
-		if (!isfinite(dc[0] + dc[1] + dc[2] + dc[3])) break;
-		for (int a = 0; a < K; a++) coef[a] += dc[a];
-	}
-	free(used);
-	free(line);
-	free(cell);
-	return 1;
-}
-
-// ---------------------------------------------------------------- one interpolation
-
-// out(x) = raw(x1 + field(x1)) |1 + field'(x1)| |1 + eddy'|, x1 = M (x + eddy(x));
-// displacements along PE, M in PE-last voxels. fg: the field, then its gradient,
-// or NULL. lines: skip those where this is 0, or NULL.
-void sc_joint_resample(const sc_geom *g, const float *raw, const float *fg, const double M[16], const double coef[4], const unsigned char *lines, float *out) {
-	const int *d = g->d, d0 = d[0], d1 = d[1], d2 = d[2];
-	const size_t s1 = (size_t)d2, s0 = (size_t)d1 * s1, side[4] = { 0, s1, s0, s0 + s1 };
-	const double kz = 1 + coef[3] / (d2 / 2.0);
-	const v4f jac = v4_set((float)fabs(kz)), one = v4_set(1), none = v4_set(0);
-	int moves = 0;
-	for (int i = 0; i < 12; i++) moves |= M[i] != (i % 5 == 0);
-	for (int i = 0; i < K; i++) moves |= coef[i] != 0;
-	for (int i = 0; i < d0; i++)
-		for (int j = 0; j < d1; j++) {
-			const size_t l = ((size_t)i * (size_t)d1 + (size_t)j) * s1;
-			if (lines && !lines[l / s1]) continue;
-			if (!moves) {
-				if (!fg) { memcpy(out + l, raw + l, s1 * sizeof(float)); continue; }
-				const float *v = raw + l, *f = fg + l, *df = f + g->nv;
-				for (int k = 0; k < d2; k++) {
-					float w;
-					const int c = cell_of(k + (double)f[k], d2, &w);
-					out[l + (size_t)k] = (v[c] + (v[c + 1] - v[c]) * w) * fabsf(1 + df[k]);
-				}
-				continue;
-			}
-			const double e0 = coef[0] + coef[1] * eddy_x(d, 0, i) + coef[2] * eddy_x(d, 1, j) - coef[3];
-			double x[3];
-			for (int a = 0; a < 3; a++) x[a] = M[4 * a] * i + M[4 * a + 1] * j + M[4 * a + 2] * e0 + M[4 * a + 3];
-			for (int k0 = 0; k0 < d2; k0 += RUN) {
-				track t[3];
-				for (int a = 0; a < 3; a++) t[a] = track_start(x[a] + M[4 * a + 2] * kz * k0, M[4 * a + 2] * kz, d2 - k0 < RUN ? d2 - k0 : RUN, d[a], a == 2);
-				// the four lines around the chunk's first voxel; cells are relative to it
-				const size_t corner = (size_t)t[0].base * s0 + (size_t)t[1].base * s1 + (size_t)t[2].base;
-				const float *near[4], *fnear[4];
-				for (int r = 0; r < 4; r++) { near[r] = raw + corner + side[r]; fnear[r] = fg ? fg + corner + side[r] : NULL; }
-				const v4i n0 = { (int)s0, (int)s0, (int)s0, (int)s0 }, n1 = { d2, d2, d2, d2 };
-				for (int q = 0; q < RUN && k0 + q < d2; q += 4) {
-					const v4i ahead = (v4i){ q, q, q, q } + (v4i){ 0, 1, 2, 3 };
-					const v4f at = v4_float(ahead);
-					v4i c0, c1, c2;
-					const v4f wx = track_cells(&t[0], at, &c0), wy = track_cells(&t[1], at, &c1);
-					const v4f xy = wx * wy, w[4] = { one - wx - wy + xy, wy - xy, wx - xy, xy };
-					const v4i in = c0 * n0 + c1 * n1 + ahead;
-					v4f shift = none, scale = jac;
-					if (fg) {
-						const v4f wz = track_cells(&t[2], at, &c2);
-						const v4i cell = in + c2;
-						const ptrdiff_t first = cell[0];
-						v4f v[4] = { none, none, none, none }; // field at both ends of the cell, gradient at both ends
-						if (cell[1] == first + 1 && cell[2] == first + 2 && cell[3] == first + 3) { // the usual case: neighbors along the line
-							for (int r = 0; r < 4; r++) {
-								const float *f = fnear[r] + first, *df = f + g->nv;
-								v[0] = v4_fma(v[0], w[r], v4_load(f)); v[1] = v4_fma(v[1], w[r], v4_load(f + 1));
-								v[2] = v4_fma(v[2], w[r], v4_load(df)); v[3] = v4_fma(v[3], w[r], v4_load(df + 1));
-							}
-						} else
-							for (int h = 0; h < 4; h++)
-								for (int r = 0; r < 4; r++) {
-									const float *f = fnear[r] + (h & 1) + (h > 1 ? g->nv : 0);
-									v[h] = v4_fma(v[h], w[r], (v4f){ f[cell[0]], f[cell[1]], f[cell[2]], f[cell[3]] });
-								}
-						shift = v4_lerp(v[0], v[1], wz);
-						scale = jac * v4_abs(one + v4_lerp(v[2], v[3], wz));
-					}
-					const v4f wz = track_clamped(&t[2], at, shift, &c2);
-					const v4i cell = in + c2;
-					int64_t to[2]; // two 64-bit moves instead of four of 32
-					memcpy(to, &cell, sizeof(to));
-					const ptrdiff_t p0 = (int32_t)to[0], p1 = to[0] >> 32, p2 = (int32_t)to[1], p3 = to[1] >> 32;
-					v4f a = none, b = none;
-					for (int r = 0; r < 4; r++) {
-						const float *v = near[r];
-						const v4f x01 = v4_pairs(v + p0, v + p1), x23 = v4_pairs(v + p2, v + p3);
-						a = v4_fma(a, w[r], V4_SHUFFLE(x01, x23, 0, 2, 4, 6));
-						b = v4_fma(b, w[r], V4_SHUFFLE(x01, x23, 1, 3, 5, 7));
-					}
-					const v4f o = v4_lerp(a, b, wz) * scale;
-					const int left = d2 - k0 - q;
-					if (left >= 4) v4_store(out + l + k0 + q, o);
-					else memcpy(out + l + k0 + q, &o, (size_t)left * sizeof(float));
-				}
-			}
-		}
+int sc_fit_motion(const sc_geom *g, const float *moving, const float *fixed, const int d[3], const double affine[16], double A[16]) {
+	return fit_motion_ws(g, moving, fixed, d, affine, A, NULL, NULL);
 }
 
 // ---------------------------------------------------------------- the series
@@ -849,6 +607,7 @@ typedef struct {
 	double affine[16], inverse[16], coarse[16], pre[16]; // coarse: PE-last voxels of the half grid to world
 	int hd[3], lone_b0;
 	size_t nh, nm;
+	size_t hp_offset, aux_offset, cell_offset; // byte offsets in each worker workspace
 	const int *where;  // masked voxels in PE-last order
 	const unsigned char *lines; // that hold masked voxels
 	float *out, *Wt, *half;
@@ -872,13 +631,36 @@ static void bvec_rotation(const eddy *e, const double A[16], double R[9]) {
 		for (int j = 0; j < 3; j++) R[3 * i + j] = P[3 * j + i] * (flip && (i == 0) != (j == 0) ? -1 : 1);
 }
 
+// Partition once, before allocating. Motion and eddy fitting run sequentially,
+// so the fit buffer and auxiliary index space can each serve both operations.
+static size_t volume_ws_bytes(eddy *e) {
+	const sc_geom *g = e->g;
+	// nv fits a signed index. Size the entire layout before narrowing on WASM32.
+	const uint64_t pad = (uint64_t)g->d[2] + 10, half = e->nh;
+	const uint64_t fit = g->nv >= 7 * half ? g->nv : 7 * half;
+	const uint64_t lines = (uint64_t)e->hd[0] * e->hd[1] * sizeof(rigid_line);
+	const uint64_t used = (uint64_t)g->nline * sizeof(size_t);
+	const uint64_t hp = (g->nv + fit) * sizeof(float);
+	const uint64_t aux = (hp + (half + 4 * pad) * sizeof(float) + 15) & ~UINT64_C(15);
+	const uint64_t cell = aux + (lines > used ? lines : used);
+	const uint64_t bytes = (cell + pad * sizeof(int) + 127) & ~UINT64_C(127);
+	if (bytes > SIZE_MAX) return 0;
+	e->hp_offset = (size_t)hp;
+	e->aux_offset = (size_t)aux;
+	e->cell_offset = (size_t)cell;
+	return (size_t)bytes;
+}
+
 // First pass: susceptibility only. Its half-resolution copy is what the
 // registration moves in every round. Later: motion and eddy field as well.
 static void volume_task(size_t i0, size_t i1, void *arg, void *wsv) {
 	const eddy *e = (const eddy *)arg;
 	const sc_geom *g = e->g;
 	static const double none[4] = { 0, 0, 0, 0 }, one[3] = { 1, 1, 1 };
-	float *raw = (float *)wsv, *fit = raw + g->nv, *hp = fit + g->nv;
+	float *raw = (float *)wsv, *fit = raw + g->nv;
+	float *hp = (float *)((char *)wsv + e->hp_offset), *line_ws = hp + e->nh;
+	void *aux = (char *)wsv + e->aux_offset;
+	int *cell_ws = (int *)((char *)wsv + e->cell_offset);
 	for (size_t v = i0; v < i1; v++) {
 		double A[16], M[16], coef[4] = { 0, 0, 0, 0 };
 		const int b0 = e->bvals[v] <= 50;
@@ -895,7 +677,7 @@ static void volume_task(size_t i0, size_t i1, void *arg, void *wsv) {
 		}
 		if (!(b0 && e->lone_b0)) {
 			double T[16];
-			if (!sc_half_f(pred, g->d, hp) || !sc_fit_motion(g, e->half + v * e->nh, hp, e->hd, e->coarse, T)) { e->fail[v] = 1; return; }
+			if (!sc_half_f(pred, g->d, hp) || !fit_motion_ws(g, e->half + v * e->nh, hp, e->hd, e->coarse, T, fit, (rigid_line *)aux)) { e->fail[v] = 1; return; }
 			sc_mul4(e->inverse, T, T);
 			sc_mul4(T, e->affine, T);
 			sc_mul4(e->pre, T, A);
@@ -904,7 +686,7 @@ static void volume_task(size_t i0, size_t i1, void *arg, void *wsv) {
 		// the eddy fit and the next round read only the mask
 		if (!b0) {
 			sc_joint_resample(g, raw, e->fg, M, none, e->lines, fit);
-			if (!sc_fit_eddy(g, fit, pred, coef)) { e->fail[v] = 1; return; }
+			if (!PICK(fit_eddy)(g, fit, pred, coef, (size_t *)aux, line_ws, cell_ws)) { e->fail[v] = 1; return; }
 		}
 		sc_joint_resample(g, raw, e->fg, M, coef, e->last ? NULL : e->lines, cor);
 		if (e->last) sc_store_f(g, cor, e->out + v * g->nv);
@@ -978,6 +760,7 @@ static void gp_pred_task(size_t i0, size_t i1, void *arg, void *ws) {
 
 int sc_gp_predict(const double *W, const float *S, int n, size_t nm, sc_pool *p, float *Y) {
 	if (n < 1 || nm == 0) return 1;
+	if (!gp_size_ok(n) || nm > SIZE_MAX / sizeof(float) / (size_t)n) return 0;
 	const size_t N = (size_t)n;
 	float *Wt = SC_NEW(float, N * N);
 	if (!Wt) return 0;
@@ -988,23 +771,43 @@ int sc_gp_predict(const double *W, const float *S, int n, size_t nm, sc_pool *p,
 	return ok;
 }
 
-// Covariance of the volumes over an evenly drawn random sample of the masked voxels.
-static void sample_covariance(const eddy *e, double *t, double *G) {
+typedef struct { const double *T; double *G; int n; size_t m; double want; } cov_ctx;
+static void cov_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const cov_ctx *c = (const cov_ctx *)arg;
+	const size_t n = (size_t)c->n;
+	(void)ws;
+	for (size_t v = i0; v < i1; v++) {
+		double *restrict g = c->G + v * n;
+		for (size_t q = 0; q < c->m; q++) {
+			const double *t = c->T + q * n, tv = t[v];
+			for (size_t w = 0; w <= v; w++) g[w] += tv * t[w] / c->want;
+		}
+	}
+}
+
+// Covariance of the volumes over an evenly drawn random sample of the masked
+// voxels; each entry sums the samples in the order they were drawn.
+static int sample_covariance(const eddy *e, double *G, sc_pool *pool) {
 	const int n = e->in->nt;
 	const size_t want = e->nm < SAMPLE ? e->nm : SAMPLE;
+	double *T = SC_NEW(double, want * (size_t)n);
+	if (!T) return 0;
 	uint64_t s = 1;
-	size_t left = want;
+	size_t left = want, m = 0;
 	memset(G, 0, sizeof(double) * (size_t)n * (size_t)n);
 	for (size_t i = 0; i < e->nm && left; i++) {
 		s = s * 6364136223846793005u + 1442695040888963407u;
 		if ((double)(s >> 11) * 0x1p-53 * (double)(e->nm - i) >= (double)left) continue;
 		left--;
-		double m = 0;
-		for (int v = 0; v < n; v++) { t[v] = (double)e->out[(size_t)v * e->g->nv + (size_t)e->where[i]]; m += t[v] / n; }
-		for (int v = 0; v < n; v++) t[v] -= m;
-		for (int v = 0; v < n; v++) for (int w = 0; w <= v; w++) G[v * n + w] += t[v] * t[w] / (double)want;
+		double *t = T + m++ * (size_t)n, mean = 0;
+		for (int v = 0; v < n; v++) { t[v] = (double)e->out[(size_t)v * e->g->nv + (size_t)e->where[i]]; mean += t[v] / n; }
+		for (int v = 0; v < n; v++) t[v] -= mean;
 	}
+	cov_ctx c = { T, G, n, m, (double)want };
+	const int ok = sc_parallel(pool, (size_t)n, cov_task, &c, 0);
+	free(T);
 	for (int v = 0; v < n; v++) for (int w = 0; w < v; w++) G[w * n + v] = G[v * n + w];
+	return ok;
 }
 
 sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bvals, double *bvecs, const double *field,
@@ -1012,7 +815,8 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
                          double *affines, sc_eddy_info *info) {
 	const int n = in->nt;
 	const size_t N = (size_t)n, nv = g->nv;
-	if (n < 2 || rounds < 1) return SC_ERR_ARG;
+	if (n < 2 || rounds < 1 || nv > INT_MAX) return SC_ERR_ARG;
+	if (!gp_size_ok(n) || nv > SIZE_MAX / sizeof(float) / N) return SC_ERR_MEM;
 	eddy e = { .g = g, .in = in, .bvals = bvals, .out = out, .first = 1 };
 	memcpy(e.affine, affine, sizeof(e.affine));
 	if (!sc_inv4(affine, e.inverse)) return SC_ERR_ARG;
@@ -1026,7 +830,10 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	e.coarse[15] = 1;
 
 	sc_status st = SC_ERR_MEM;
-	const size_t ws = sizeof(float) * (2 * nv + e.nh);
+	const size_t ws = volume_ws_bytes(&e);
+	if (!ws) return SC_ERR_MEM;
+	const size_t nthr = (size_t)sc_pool_threads(pool);
+	char *ws_vol = (char *)sc_alloc(nthr, ws);
 	float *fg = SC_NEW(float, field ? 2 * nv : 1);
 	double *ref = SC_NEW(double, nv);
 	double *small = SC_NEW(double, 2 * N * N + 32 * N), *orig = small ? small + 2 * N * N + 29 * N : NULL;
@@ -1035,7 +842,7 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	e.fail = (int *)calloc(N, sizeof(int));
 	e.half = SC_NEW(float, N * e.nh);
 	e.Wt = SC_NEW(float, N * N);
-	if (!fg || !ref || !small || !where || !lines || !e.fail || !e.half || !e.Wt) goto done;
+	if (!ws_vol || !fg || !ref || !small || !where || !lines || !e.fail || !e.half || !e.Wt) goto done;
 	double *G = small;
 	e.W = G + N * N;
 	e.rot = e.W + N * N;
@@ -1051,7 +858,7 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 		fg[i] = (float)field[i];
 		fg[nv + i] = (float)((field[i + up] - field[i - dn]) / (double)(up + dn));
 	}
-	if (!sc_parallel(pool, N, volume_task, &e, ws)) goto done;
+	sc_parallel_buf(pool, N, volume_task, &e, ws_vol, ws);
 	for (int v = 0; v < n; v++) if (e.fail[v]) { if (e.fail[v] == SC_ERR_DATA) st = SC_ERR_DATA; goto done; }
 
 	// mask: 8% of the maximum of the mean b0 (of all volumes if there is none)
@@ -1084,11 +891,11 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 		e.last = it == rounds - 1;
 		double h[4] = { 0, 0, 0, 0 }, *dirs = e.mean + N; // 3 N
 		for (int v = 0; v < n; v++) for (int a = 0; a < 3; a++) dirs[a * n + v] = bvals[v] <= 50 ? 0 : bvecs[a * n + v];
-		sample_covariance(&e, e.mean, G);
+		if (!sample_covariance(&e, G, pool)) goto done;
 		if (!sc_gp_weights(G, bvals, dirs, n, h, e.W)) goto done;
 		for (int v = 0; v < n; v++) for (int w = 0; w < n; w++) e.Wt[w * n + v] = (float)e.W[v * n + w];
 		if (!sc_parallel(pool, (e.nm + BLOCK - 1) / BLOCK, predict_task, &e, sizeof(float) * 2 * N * BLOCK)) goto done;
-		if (!sc_parallel(pool, N, volume_task, &e, ws)) goto done;
+		sc_parallel_buf(pool, N, volume_task, &e, ws_vol, ws);
 		double sum = 0;
 		for (int v = 0; v < n; v++) {
 			const double *R = e.rot + 9 * v;
@@ -1105,7 +912,7 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	}
 	st = SC_OK;
 done:
-	free(fg); free(ref); free(small); free(where); free(lines); free(e.fail); free(e.half); free(e.Wt);
+	free(ws_vol); free(fg); free(ref); free(small); free(where); free(lines); free(e.fail); free(e.half); free(e.Wt);
 	return st;
 }
 

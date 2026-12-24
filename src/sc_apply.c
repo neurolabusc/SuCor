@@ -1,6 +1,97 @@
 // sc_apply.c -- Stage 5, the sum-conserving correction, and the maps derived
 // from a field.
 #include "sc_core.h"
+#include "sc_simd.h"
+
+#ifdef SC_AVX2
+SC_AVX2_FN static inline void transpose8x8_ps(__m256 r[8]) {
+	__m256 t0 = _mm256_unpacklo_ps(r[0], r[1]), t1 = _mm256_unpackhi_ps(r[0], r[1]);
+	__m256 t2 = _mm256_unpacklo_ps(r[2], r[3]), t3 = _mm256_unpackhi_ps(r[2], r[3]);
+	__m256 t4 = _mm256_unpacklo_ps(r[4], r[5]), t5 = _mm256_unpackhi_ps(r[4], r[5]);
+	__m256 t6 = _mm256_unpacklo_ps(r[6], r[7]), t7 = _mm256_unpackhi_ps(r[6], r[7]);
+	__m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44), s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+	__m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44), s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+	__m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44), s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+	__m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44), s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+	r[0] = _mm256_permute2f128_ps(s0, s4, 0x20); r[1] = _mm256_permute2f128_ps(s1, s5, 0x20);
+	r[2] = _mm256_permute2f128_ps(s2, s6, 0x20); r[3] = _mm256_permute2f128_ps(s3, s7, 0x20);
+	r[4] = _mm256_permute2f128_ps(s0, s4, 0x31); r[5] = _mm256_permute2f128_ps(s1, s5, 0x31);
+	r[6] = _mm256_permute2f128_ps(s2, s6, 0x31); r[7] = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
+// Transpose 8x8 scanner tiles with scalar tails, keeping NIfTI scaling exact.
+SC_AVX2_FN static void load16(const sc_series *s, size_t base, const sc_geom *g, float *out) {
+	const int nx = g->d[0], nz = g->d[1], ny = g->d[2];
+	const size_t stride = (size_t)nz * (size_t)ny;
+	const int unscaled = s->slope == 1.0 && s->inter == 0.0;
+	const int is_signed = s->datatype == 4;
+	const __m256d m = _mm256_set1_pd(s->slope), b = _mm256_set1_pd(s->inter);
+	for (int z = 0; z < nz; z++) {
+		const uint16_t *slice = (const uint16_t *)s->data + base + (size_t)z * g->fs[1];
+		int x = 0;
+		for (; x + 8 <= nx; x += 8) {
+			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
+			int y = 0;
+			for (; y + 8 <= ny; y += 8) {
+				__m256 row[8];
+				for (int r = 0; r < 8; r++) {
+					const __m128i u = _mm_loadu_si128((const __m128i *)(slice + x + (size_t)(y + r) * (size_t)nx));
+					const __m256i v = is_signed ? _mm256_cvtepi16_epi32(u) : _mm256_cvtepu16_epi32(u);
+					if (unscaled) {
+						row[r] = _mm256_cvtepi32_ps(v);
+					} else {
+						const __m128 lo = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_mul_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(v)), m), b));
+						const __m128 hi = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_mul_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(v, 1)), m), b));
+						row[r] = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+					}
+				}
+				transpose8x8_ps(row);
+				for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst + (size_t)r * stride + y, row[r]);
+			}
+			for (; y < ny; y++) {
+				for (int r = 0; r < 8; r++) {
+					const uint16_t u = slice[x + r + (size_t)y * (size_t)nx];
+					const double v = is_signed ? (double)(int16_t)u : (double)u;
+					dst[(size_t)r * stride + y] = (float)(v * s->slope + s->inter);
+				}
+			}
+		}
+		for (; x < nx; x++) {
+			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
+			for (int y = 0; y < ny; y++) {
+				const uint16_t u = slice[x + (size_t)y * (size_t)nx];
+				const double v = is_signed ? (double)(int16_t)u : (double)u;
+				dst[y] = (float)(v * s->slope + s->inter);
+			}
+		}
+	}
+}
+
+SC_AVX2_FN static void store_f_avx2(const sc_geom *g, const float *v, float *out) {
+	const int nx = g->d[0], nz = g->d[1], ny = g->d[2];
+	const size_t stride = (size_t)nz * (size_t)ny, s1 = g->fs[1];
+	for (int z = 0; z < nz; z++) {
+		float *slice = out + (size_t)z * s1;
+		int x = 0;
+		for (; x + 8 <= nx; x += 8) {
+			const float *src = v + (size_t)x * stride + (size_t)z * (size_t)ny;
+			int y = 0;
+			for (; y + 8 <= ny; y += 8) {
+				__m256 row[8];
+				for (int r = 0; r < 8; r++) row[r] = _mm256_loadu_ps(src + (size_t)r * stride + y);
+				transpose8x8_ps(row);
+				for (int r = 0; r < 8; r++) _mm256_storeu_ps(slice + x + (size_t)(y + r) * (size_t)nx, row[r]);
+			}
+			for (; y < ny; y++)
+				for (int r = 0; r < 8; r++) slice[x + r + (size_t)y * (size_t)nx] = src[(size_t)r * stride + y];
+		}
+		for (; x < nx; x++) {
+			const float *src = v + (size_t)x * stride + (size_t)z * (size_t)ny;
+			for (int y = 0; y < ny; y++) slice[x + (size_t)y * (size_t)nx] = src[y];
+		}
+	}
+}
+#endif
 
 int sc_datatype_bytes(int t) {
 	switch (t) {

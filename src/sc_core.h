@@ -13,7 +13,8 @@
 
 static inline void *sc_alloc(size_t n, size_t size) {
 	if (size && n > SIZE_MAX / size) return NULL;
-	return malloc(n * size ? n * size : 1);
+	size_t bytes = n * size;
+	return malloc(bytes ? bytes : 1);
 }
 #define SC_NEW(T, n) ((T *)sc_alloc((n), sizeof(T)))
 static inline double sc_max(double a, double b) { return a > b ? a : b; }
@@ -24,17 +25,20 @@ static inline double sc_min(double a, double b) { return a < b ? a : b; }
 // Returns 0, with nothing run, if the scratch cannot be allocated.
 typedef void (*sc_task)(size_t i0, size_t i1, void *arg, void *ws);
 int sc_parallel(sc_pool *p, size_t n, sc_task fn, void *arg, size_t wsbytes);
+int sc_pool_threads(const sc_pool *p);
+void sc_parallel_buf(sc_pool *p, size_t n, sc_task fn, void *arg, void *ws, size_t wsbytes);
 
 // ---- sc_filt.c
 enum { SC_NEAREST, SC_REFLECT };
 // Gaussian of a contiguous d[0] x d[1] x d[2] volume, positions visited in `order`.
 int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p);
+int sc_gauss_into_max_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p, double *out_max);
 int sc_gauss_f(float *v, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p);
 int sc_gauss_d(double *v, double *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p);
 double sc_fwhm_sigma(double fwhm);
 void sc_block_dims(const int d[3], int ss, int o[3]);
-void sc_block_mean_f(const float *v, const int d[3], int ss, float *out);
-void sc_block_mean_d(const double *v, const int d[3], int ss, double *out);
+void sc_block_mean_f(const float *v, const int d[3], int ss, float *out, sc_pool *p);
+void sc_block_mean_d(const double *v, const int d[3], int ss, double *out, sc_pool *p);
 // Trilinear: block-mean grid back to d (edges extended), and scipy's zoom(v, 0.5, order=1).
 int sc_upsample_f(const float *v, const int cd[3], int ss, float *out, const int d[3], sc_pool *p);
 int sc_upsample_d(const double *v, const int cd[3], int ss, double *out, const int d[3], sc_pool *p);
@@ -63,6 +67,13 @@ void sc_fft_free(sc_fft *f);
 size_t sc_fft_bins(const sc_fft *f); // d0 * d1 * (d2 / 2 + 1)
 int sc_rfft3(const sc_fft *f, const double *x, double *re, double *im, sc_pool *p);
 int sc_irfft3(const sc_fft *f, double *re, double *im, double *x, sc_pool *p); // normalized
+// Applied to the spectrum of column (j, k0 .. k0 + m - 1) along axis 0: entry (i, k0 + l) at [i * SC_FFT_LANES + l].
+#define SC_FFT_LANES 8
+typedef void (*sc_spectral)(void *arg, int j, int k0, int m, double *re, double *im);
+// y = irfft3(fn(rfft3(x))); re, im: the spectrum, overwritten. If dot is non-NULL, *dot = x . y.
+int sc_fft_filter(const sc_fft *f, const double *x, double *re, double *im, sc_spectral fn, void *arg, double *y, double *dot, sc_pool *p);
+// y = irfft3(fn(sre, sim)), the spectrum unchanged; re, im: work of the same size.
+int sc_irfft3_filter(const sc_fft *f, const double *sre, const double *sim, sc_spectral fn, void *arg, double *re, double *im, double *y, sc_pool *p);
 
 // ---- sc_ot.c, sc_charb.c
 void sc_edge_field(const double *u, int n, double *ue);

@@ -270,7 +270,9 @@ typedef struct {
 #define REVERSE_ORDER(x) ((x)==LSB_FIRST ? MSB_FIRST : LSB_FIRST)
 
 /* Datatype codes */
+#ifndef DT_UNKNOWN /* <dirent.h> also defines it, as 0 */
 #define DT_UNKNOWN     0
+#endif
 #define DT_BINARY      1
 #define DT_UINT8       2
 #define DT_INT16       4

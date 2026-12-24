@@ -1,12 +1,13 @@
 // sc_thread.c -- persistent pthread pool with one primitive, parallel-for.
 #include "sc_core.h"
+#include "sc_simd.h"
 
 #include <pthread.h>
 #include <unistd.h>
 
-#define CHUNKS_PER_THREAD 8 // lines through air cost far less than lines through the head
+#define CHUNKS_PER_THREAD 4 // fewer atomic fetch_adds while still balancing head vs air lines
 
-#define SPINS 4000 // some 20 us: Stages 3 and 4 run thousands of short loops, and waking a thread costs as much as one
+#define SPINS 6000 // keeps workers awake across short gaps in Stages 3 & 4, parks during long serial/I/O phases
 
 // state: loop number << 17 | OPEN | workers inside. A worker joins only an open loop, so the
 // caller closes it when the work has run out and never waits for threads that are still waking.
@@ -15,17 +16,24 @@
 
 typedef struct { sc_pool *p; int slot; } worker_arg;
 struct sc_pool {
-	int nthreads, nspawned; // nthreads includes the caller
-	pthread_t *tid;
-	worker_arg *wargs;
-	pthread_mutex_t mtx;
-	pthread_cond_t cv_work, cv_done;
+	// Read-only during a parallel region (separated by cache-line pads from hot atomics)
 	sc_task fn;
 	void *arg;
-	char *ws, *ws_buf;
-	size_t ws_cap, wsbytes, n, next, chunk;
+	char *ws;
+	size_t wsbytes, n, chunk;
+	int nthreads, nspawned;
+	pthread_t *tid;
+	worker_arg *wargs;
+	char *ws_buf;
+	size_t ws_cap;
+	char pad0[64];
+	size_t next;
+	char pad1[64];
 	uint64_t state;
+	char pad2[64];
 	int parked, shutdown;
+	pthread_mutex_t mtx;
+	pthread_cond_t cv_work, cv_done;
 };
 
 static inline void relax(void) {
@@ -89,10 +97,9 @@ sc_pool *sc_pool_create(int nthreads) {
 	if (!p) return NULL;
 	p->tid = (pthread_t *)calloc((size_t)nthreads, sizeof(pthread_t));
 	p->wargs = (worker_arg *)calloc((size_t)nthreads, sizeof(worker_arg));
-	if (!p->tid || !p->wargs) { free(p->tid); free(p->wargs); free(p); return NULL; }
-	pthread_mutex_init(&p->mtx, NULL);
-	pthread_cond_init(&p->cv_work, NULL);
-	pthread_cond_init(&p->cv_done, NULL);
+	if (!p->tid || !p->wargs || pthread_mutex_init(&p->mtx, NULL)) goto fail;
+	if (pthread_cond_init(&p->cv_work, NULL)) goto fail_mutex;
+	if (pthread_cond_init(&p->cv_done, NULL)) goto fail_work;
 	// fewer threads than asked for is slower, not wrong
 	for (int i = 0; i < nthreads - 1; i++) {
 		p->wargs[i].p = p;
@@ -102,6 +109,15 @@ sc_pool *sc_pool_create(int nthreads) {
 	}
 	p->nthreads = p->nspawned + 1;
 	return p;
+fail_work:
+	pthread_cond_destroy(&p->cv_work);
+fail_mutex:
+	pthread_mutex_destroy(&p->mtx);
+fail:
+	free(p->tid);
+	free(p->wargs);
+	free(p);
+	return NULL;
 }
 
 void sc_pool_free(sc_pool *p) {
@@ -120,9 +136,41 @@ void sc_pool_free(sc_pool *p) {
 	free(p);
 }
 
+int sc_pool_threads(const sc_pool *p) { return p ? p->nthreads : 1; }
+
+void sc_parallel_buf(sc_pool *p, size_t n, sc_task fn, void *arg, void *ws, size_t wsbytes) {
+	if (n == 0) return;
+	const size_t nt = p ? (size_t)p->nthreads : 1;
+	if (nt == 1) {
+		fn(0, n, arg, ws);
+		return;
+	}
+	// no worker is inside: the fields are the caller's
+	p->fn = fn; p->arg = arg; p->ws = (char *)ws; p->wsbytes = wsbytes;
+	p->n = n;
+	p->next = 0;
+	p->chunk = n / (nt * CHUNKS_PER_THREAD);
+	if (p->chunk == 0) p->chunk = 1;
+	__atomic_store_n(&p->state, ((get_state(p) >> 17) + 1) << 17 | OPEN, __ATOMIC_SEQ_CST);
+	if (__atomic_load_n(&p->parked, __ATOMIC_SEQ_CST)) {
+		pthread_mutex_lock(&p->mtx);
+		pthread_cond_broadcast(&p->cv_work);
+		pthread_mutex_unlock(&p->mtx);
+	}
+	run_chunks(p, p->nspawned);
+	uint64_t s = __atomic_and_fetch(&p->state, ~(uint64_t)OPEN, __ATOMIC_SEQ_CST);
+	for (int k = 0; k < SPINS && INSIDE(s); k++) { relax(); s = get_state(p); }
+	if (INSIDE(s)) {
+		pthread_mutex_lock(&p->mtx);
+		while (INSIDE(get_state(p))) pthread_cond_wait(&p->cv_done, &p->mtx);
+		pthread_mutex_unlock(&p->mtx);
+	}
+}
+
 int sc_parallel(sc_pool *p, size_t n, sc_task fn, void *arg, size_t wsbytes) {
 	if (n == 0) return 1;
 	const size_t nt = p ? (size_t)p->nthreads : 1;
+	if (wsbytes > SIZE_MAX - 127) return 0;
 	wsbytes = (wsbytes + 127) & ~(size_t)127; // keep workers off each other's cache lines
 	char *ws = NULL;
 	int cached = 0;
@@ -143,30 +191,28 @@ int sc_parallel(sc_pool *p, size_t n, sc_task fn, void *arg, size_t wsbytes) {
 			if (!ws) return 0;
 		}
 	}
-	if (nt == 1) {
-		fn(0, n, arg, ws);
-	} else {
-		// no worker is inside: the fields are the caller's
-		p->fn = fn; p->arg = arg; p->ws = ws; p->wsbytes = wsbytes;
-		p->n = n;
-		p->next = 0;
-		p->chunk = n / (nt * CHUNKS_PER_THREAD);
-		if (p->chunk == 0) p->chunk = 1;
-		__atomic_store_n(&p->state, ((get_state(p) >> 17) + 1) << 17 | OPEN, __ATOMIC_SEQ_CST);
-		if (__atomic_load_n(&p->parked, __ATOMIC_SEQ_CST)) {
-			pthread_mutex_lock(&p->mtx);
-			pthread_cond_broadcast(&p->cv_work);
-			pthread_mutex_unlock(&p->mtx);
-		}
-		run_chunks(p, p->nspawned);
-		uint64_t s = __atomic_and_fetch(&p->state, ~(uint64_t)OPEN, __ATOMIC_SEQ_CST);
-		for (int k = 0; k < SPINS && INSIDE(s); k++) { relax(); s = get_state(p); }
-		if (INSIDE(s)) {
-			pthread_mutex_lock(&p->mtx);
-			while (INSIDE(get_state(p))) pthread_cond_wait(&p->cv_done, &p->mtx);
-			pthread_mutex_unlock(&p->mtx);
-		}
-	}
+	sc_parallel_buf(p, n, fn, arg, ws, wsbytes);
 	if (!cached) free(ws);
 	return 1;
 }
+
+// ---------------------------------------------------------------- instructions
+
+#ifdef SC_AVX2
+static int simd_want = 1, simd_have = -1;
+int sc_avx2(void) {
+	int have = __atomic_load_n(&simd_have, __ATOMIC_RELAXED);
+	if (have < 0) {
+		__builtin_cpu_init();
+		have = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"); // and the system saves the registers
+		__atomic_store_n(&simd_have, have, __ATOMIC_RELAXED);
+	}
+	return have && __atomic_load_n(&simd_want, __ATOMIC_RELAXED);
+}
+int sc_simd(int level) {
+	if (level >= 0) __atomic_store_n(&simd_want, level > 0, __ATOMIC_RELAXED);
+	return sc_avx2();
+}
+#else
+int sc_simd(int level) { (void)level; return 0; }
+#endif

@@ -70,6 +70,40 @@ static void scan_task(size_t i0, size_t i1, void *arg, void *ws) {
 	}
 }
 
+#ifdef SC_AVX2
+SC_AVX2_FN static void scan_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const scan_ctx *c = (const scan_ctx *)arg;
+	const __m256 vinf = _mm256_set1_ps(INFINITY), vbig = _mm256_set1_ps(0x1p23f);
+	const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t s = b * c->blk, e = s + c->blk < c->n ? s + c->blk : c->n;
+		double lo = INFINITY, hi = -INFINITY;
+		__m256 vlo = _mm256_set1_ps(INFINITY), vhi = _mm256_set1_ps(-INFINITY);
+		__m256i odd = _mm256_setzero_si256();
+		size_t i = s;
+		for (; i + 8 <= e; i += 8) {
+			const __m256 x = _mm256_loadu_ps(c->v + i), a = _mm256_and_ps(x, absmask);
+			const __m256 fin = _mm256_cmp_ps(a, vinf, _CMP_LT_OQ);
+			const __m256 sml = _mm256_cmp_ps(a, vbig, _CMP_LT_OQ);
+			vlo = _mm256_blendv_ps(vlo, x, _mm256_and_ps(fin, _mm256_cmp_ps(x, vlo, _CMP_LT_OQ)));
+			vhi = _mm256_blendv_ps(vhi, x, _mm256_and_ps(fin, _mm256_cmp_ps(x, vhi, _CMP_GT_OQ)));
+			const __m256 t = _mm256_and_ps(sml, x);
+			const __m256 ne = _mm256_cmp_ps(_mm256_cvtepi32_ps(_mm256_cvttps_epi32(t)), t, _CMP_NEQ_OQ);
+			odd = _mm256_or_si256(odd, _mm256_castps_si256(ne));
+		}
+		int whole = _mm256_testz_si256(odd, odd);
+		float lt[8], ht[8]; _mm256_storeu_ps(lt, vlo); _mm256_storeu_ps(ht, vhi);
+		for (int q = 0; q < 8; q++) { lo = sc_min(lo, (double)lt[q]); hi = sc_max(hi, (double)ht[q]); }
+		for (; i < e; i++) {
+			const float x = c->v[i];
+			if (isfinite(x)) { lo = sc_min(lo, (double)x); hi = sc_max(hi, (double)x); whole &= x == rintf(x); }
+		}
+		c->lo[b] = lo; c->hi[b] = hi; c->whole[b] = whole;
+	}
+}
+#endif
+
 static void quant_params(const float *v, size_t n, int type, double *out_m, double *out_b, sc_pool *pool) {
 	const size_t blk = 65536, nb = (n + blk - 1) / blk;
 	double lo = INFINITY, hi = -INFINITY;
@@ -79,7 +113,11 @@ static void quant_params(const float *v, size_t n, int type, double *out_m, doub
 		int *w_a = SC_NEW(int, nb);
 		if (lo_a && w_a) {
 			scan_ctx c = { v, n, blk, lo_a, lo_a + nb, w_a };
+#ifdef SC_AVX2
+			sc_parallel(pool, nb, sc_avx2() ? scan_task_avx2 : scan_task, &c, 0);
+#else
 			sc_parallel(pool, nb, scan_task, &c, 0);
+#endif
 			for (size_t b = 0; b < nb; b++) {
 				lo = sc_min(lo, lo_a[b]); hi = sc_max(hi, lo_a[nb + b]); whole &= w_a[b];
 			}
@@ -109,7 +147,42 @@ static void quant_params(const float *v, size_t n, int type, double *out_m, doub
 	*out_m = m; *out_b = b;
 }
 
+#ifdef SC_AVX2
+SC_AVX2_FN static void quantize16_avx2(const float *v, size_t n, int is_signed, double m, double b, void *dst) {
+	const double tmin = is_signed ? INT16_MIN : 0, tmax = is_signed ? INT16_MAX : UINT16_MAX;
+	const __m256d vm = _mm256_set1_pd(m), vb = _mm256_set1_pd(b);
+	const __m256d vlo = _mm256_set1_pd(tmin), vhi = _mm256_set1_pd(tmax);
+	const __m256d vinf = _mm256_set1_pd(INFINITY), absmask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+	uint16_t *out = (uint16_t *)dst;
+	size_t i = 0;
+	for (; i + 8 <= n; i += 8) {
+		const __m256d d0 = _mm256_cvtps_pd(_mm_loadu_ps(v + i));
+		const __m256d d1 = _mm256_cvtps_pd(_mm_loadu_ps(v + i + 4));
+		const __m256d f0 = _mm256_cmp_pd(_mm256_and_pd(d0, absmask), vinf, _CMP_LT_OQ);
+		const __m256d f1 = _mm256_cmp_pd(_mm256_and_pd(d1, absmask), vinf, _CMP_LT_OQ);
+		const __m256d r0 = _mm256_and_pd(f0, _mm256_round_pd(_mm256_div_pd(_mm256_sub_pd(d0, vb), vm), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+		const __m256d r1 = _mm256_and_pd(f1, _mm256_round_pd(_mm256_div_pd(_mm256_sub_pd(d1, vb), vm), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+		const __m128i i0 = _mm256_cvttpd_epi32(_mm256_min_pd(_mm256_max_pd(r0, vlo), vhi));
+		const __m128i i1 = _mm256_cvttpd_epi32(_mm256_min_pd(_mm256_max_pd(r1, vlo), vhi));
+		const __m128i pk = is_signed ? _mm_packs_epi32(i0, i1) : _mm_packus_epi32(i0, i1);
+		_mm_storeu_si128((__m128i *)(out + i), pk);
+	}
+	for (; i < n; i++) {
+		const double x = isfinite(v[i]) ? rint(((double)v[i] - b) / m) : 0;
+		const double c = sc_min(sc_max(x, tmin), tmax);
+		if (is_signed) { const int16_t t = (int16_t)c; memcpy(out + i, &t, 2); }
+		else { const uint16_t t = (uint16_t)c; memcpy(out + i, &t, 2); }
+	}
+}
+#endif
+
 static void quantize_slice(const float *v, size_t n, int type, double m, double b, void *dst) {
+#ifdef SC_AVX2
+	if ((type == DT_INT16 || type == DT_UINT16) && sc_avx2()) {
+		quantize16_avx2(v, n, type == DT_INT16, m, b, dst);
+		return;
+	}
+#endif
 #define PUT(code, T, MIN, MAX) case code: { \
 	const double tmin = MIN, tmax = MAX; \
 	for (size_t i = 0; i < n; i++) { \
@@ -139,7 +212,12 @@ typedef struct {
 
 static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const gz_ctx *g = (const gz_ctx *)arg;
+	z_stream zs;
+	memset(&zs, 0, sizeof(zs));
+	// runs only: twice as fast as matching strings; files are 5% smaller (diffusion) to 5% larger (fMRI)
+	const int zinit = deflateInit2(&zs, g->level, Z_DEFLATED, -15, 8, Z_RLE) == Z_OK;
 	for (size_t c = i0; c < i1; c++) {
+		if (!zinit) { g->fail[c] = 1; continue; }
 		const size_t v0 = c * g->chunk_vox;
 		const size_t cnt = g->n - v0 < g->chunk_vox ? g->n - v0 : g->chunk_vox;
 		const size_t hlen = c == 0 ? 352 : 0;
@@ -156,13 +234,10 @@ static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
 		}
 		g->crc[c] = crc32(0L, raw, (uInt)raw_len);
 		g->ulen[c] = raw_len;
-		z_stream zs;
-		memset(&zs, 0, sizeof(zs));
-		// runs only: twice as fast as matching strings; files are 5% smaller (diffusion) to 5% larger (fMRI)
-		if (deflateInit2(&zs, g->level, Z_DEFLATED, -15, 8, Z_RLE) != Z_OK) { g->fail[c] = 1; continue; }
+		if (c > i0 && deflateReset(&zs) != Z_OK) { g->fail[c] = 1; continue; }
 		const size_t cap = (size_t)deflateBound(&zs, (uLong)raw_len) + 64;
 		unsigned char *out = (unsigned char *)malloc(cap);
-		if (!out) { deflateEnd(&zs); g->fail[c] = 1; continue; }
+		if (!out) { g->fail[c] = 1; continue; }
 		zs.next_in = (Bytef *)raw;
 		zs.avail_in = (uInt)raw_len;
 		zs.next_out = out;
@@ -170,11 +245,11 @@ static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
 		const int flush = c + 1 == g->nchunks ? Z_FINISH : Z_FULL_FLUSH;
 		const int rc = deflate(&zs, flush);
 		const int ok = flush == Z_FINISH ? rc == Z_STREAM_END : (rc == Z_OK && zs.avail_in == 0);
-		deflateEnd(&zs);
 		if (!ok) { free(out); g->fail[c] = 1; continue; }
 		g->cbuf[c] = out;
 		g->clen[c] = (size_t)zs.total_out;
 	}
+	if (zinit) deflateEnd(&zs);
 }
 
 // Returns 1 on success, 0 on write/alloc error, -1 to fall back to nifti_image_write_status.

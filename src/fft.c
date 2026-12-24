@@ -8,8 +8,9 @@
 #endif
 
 #include "sc_core.h"
+#include "sc_simd.h"
 
-#define LANES 8
+#define LANES SC_FFT_LANES
 #define MAXRAD 32
 
 typedef struct { int n, nrad, maxrad, rad[MAXRAD]; double *w; } plan; // w: cos, sin of 2 pi j / n
@@ -39,177 +40,36 @@ static int plan_init(plan *p, int n) {
 // re, im: n x LANES in, transformed in place. t: work_size doubles.
 static size_t work_size(const plan *p) { return (size_t)(2 * p->n + 4 * p->maxrad) * LANES; }
 
+// FW doubles per vector FV; the same operations on every lane, unfused, so the same bits at any width
+#define LD(p) ({ FV ld_; memcpy(&ld_, (p), sizeof(ld_)); ld_; })
+#define ST(p, x) do { const FV st_ = (x); memcpy((p), &st_, sizeof(st_)); } while (0)
+typedef double fft_v2 __attribute__((vector_size(16)));
+#define FFT_NAME fft_base
+#define FFT_ATTR
+#define FV fft_v2
+#define FW 2
+#include "fft_lanes.inc"
+#undef FFT_NAME
+#undef FFT_ATTR
+#undef FV
+#undef FW
+#ifdef SC_AVX2
+typedef double fft_v4 __attribute__((vector_size(32)));
+#define FFT_NAME fft_avx2
+#define FFT_ATTR SC_AVX2_FN
+#define FV fft_v4
+#define FW 4
+#include "fft_lanes.inc"
+#undef FFT_NAME
+#undef FFT_ATTR
+#undef FV
+#undef FW
+#endif
 static void fft_lanes(const plan *p, double *re, double *im, double sgn, double *t) {
-	const int n = p->n;
-	double *ar = re, *ai = im, *br = t, *bi = t + (size_t)n * LANES;
-	double *vr = bi + (size_t)n * LANES, *vi = vr + (size_t)p->maxrad * LANES;
-	double *sr = vi + (size_t)p->maxrad * LANES, *si = sr + (size_t)p->maxrad * LANES;
-	int L = n, M = 1;
-	for (int st = 0; st < p->nrad; st++) {
-		const int r = p->rad[st], Lp = L / r, Mp = M * r, tw = n / Mp, h = r / 2;
-		for (int jp = 0; jp < Lp; jp++)
-			for (int m = 0; m < M; m++) {
-				for (int a = 0; a < r; a++) {
-					const size_t src = (size_t)((jp + Lp * a) * M + m) * LANES;
-					const double c = p->w[2 * (a * m * tw)], s = sgn * p->w[2 * (a * m * tw) + 1];
-					const double *restrict xr = ar + src, *restrict xi = ai + src;
-					double *restrict yr = vr + a * LANES, *restrict yi = vi + a * LANES;
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-					if (a == 0 || m == 0) {
-						memcpy(yr, xr, LANES * sizeof(double));
-						memcpy(yi, xi, LANES * sizeof(double));
-					} else {
-						for (int l = 0; l < LANES; l += 2) {
-							const float64x2_t rx = vld1q_f64(xr + l), ix = vld1q_f64(xi + l);
-							vst1q_f64(yr + l, vsubq_f64(vmulq_n_f64(rx, c), vmulq_n_f64(ix, s)));
-							vst1q_f64(yi + l, vaddq_f64(vmulq_n_f64(rx, s), vmulq_n_f64(ix, c)));
-						}
-					}
-#else
-					for (int l = 0; l < LANES; l++) {
-						yr[l] = xr[l] * c - xi[l] * s;
-						yi[l] = xr[l] * s + xi[l] * c;
-					}
+#ifdef SC_AVX2
+	if (sc_avx2()) { fft_avx2(p, re, im, sgn, t); return; }
 #endif
-				}
-				double *dr = br + (size_t)(jp * Mp + m) * LANES, *di = bi + (size_t)(jp * Mp + m) * LANES;
-				const size_t q = (size_t)M * LANES;
-				if (r == 4) {
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-					for (int l = 0; l < LANES; l += 2) {
-						const float64x2_t v0r = vld1q_f64(vr + l), v0i = vld1q_f64(vi + l);
-						const float64x2_t v1r = vld1q_f64(vr + LANES + l), v1i = vld1q_f64(vi + LANES + l);
-						const float64x2_t v2r = vld1q_f64(vr + 2 * LANES + l), v2i = vld1q_f64(vi + 2 * LANES + l);
-						const float64x2_t v3r = vld1q_f64(vr + 3 * LANES + l), v3i = vld1q_f64(vi + 3 * LANES + l);
-						const float64x2_t pr = vaddq_f64(v0r, v2r), pi = vaddq_f64(v0i, v2i);
-						const float64x2_t mr = vsubq_f64(v0r, v2r), mi = vsubq_f64(v0i, v2i);
-						const float64x2_t ur = vaddq_f64(v1r, v3r), ui = vaddq_f64(v1i, v3i);
-						const float64x2_t wr = vmulq_n_f64(vsubq_f64(v1r, v3r), sgn);
-						const float64x2_t wi = vmulq_n_f64(vsubq_f64(v1i, v3i), sgn);
-						vst1q_f64(dr + l, vaddq_f64(pr, ur));         vst1q_f64(di + l, vaddq_f64(pi, ui));
-						vst1q_f64(dr + q + l, vsubq_f64(mr, wi));     vst1q_f64(di + q + l, vaddq_f64(mi, wr));
-						vst1q_f64(dr + 2 * q + l, vsubq_f64(pr, ur)); vst1q_f64(di + 2 * q + l, vsubq_f64(pi, ui));
-						vst1q_f64(dr + 3 * q + l, vaddq_f64(mr, wi)); vst1q_f64(di + 3 * q + l, vsubq_f64(mi, wr));
-					}
-#else
-					for (int l = 0; l < LANES; l++) {
-						const double pr = vr[l] + vr[2 * LANES + l], pi = vi[l] + vi[2 * LANES + l];
-						const double mr = vr[l] - vr[2 * LANES + l], mi = vi[l] - vi[2 * LANES + l];
-						const double ur = vr[LANES + l] + vr[3 * LANES + l], ui = vi[LANES + l] + vi[3 * LANES + l];
-						const double wr = sgn * (vr[LANES + l] - vr[3 * LANES + l]), wi = sgn * (vi[LANES + l] - vi[3 * LANES + l]);
-						dr[l] = pr + ur;         di[l] = pi + ui;
-						dr[q + l] = mr - wi;     di[q + l] = mi + wr;
-						dr[2 * q + l] = pr - ur; di[2 * q + l] = pi - ui;
-						dr[3 * q + l] = mr + wi; di[3 * q + l] = mi - wr;
-					}
-#endif
-				} else if (r == 2) {
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-					for (int l = 0; l < LANES; l += 2) {
-						const float64x2_t v0r = vld1q_f64(vr + l), v0i = vld1q_f64(vi + l);
-						const float64x2_t v1r = vld1q_f64(vr + LANES + l), v1i = vld1q_f64(vi + LANES + l);
-						vst1q_f64(dr + l, vaddq_f64(v0r, v1r));     vst1q_f64(di + l, vaddq_f64(v0i, v1i));
-						vst1q_f64(dr + q + l, vsubq_f64(v0r, v1r)); vst1q_f64(di + q + l, vsubq_f64(v0i, v1i));
-					}
-#else
-					for (int l = 0; l < LANES; l++) {
-						dr[l] = vr[l] + vr[LANES + l];     di[l] = vi[l] + vi[LANES + l];
-						dr[q + l] = vr[l] - vr[LANES + l]; di[q + l] = vi[l] - vi[LANES + l];
-					}
-#endif
-				} else if (r == 3) {
-					const double c3 = p->w[2 * (n / 3)], s3 = sgn * p->w[2 * (n / 3) + 1];
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-					for (int l = 0; l < LANES; l += 2) {
-						const float64x2_t v0r = vld1q_f64(vr + l), v0i = vld1q_f64(vi + l);
-						const float64x2_t v1r = vld1q_f64(vr + LANES + l), v1i = vld1q_f64(vi + LANES + l);
-						const float64x2_t v2r = vld1q_f64(vr + 2 * LANES + l), v2i = vld1q_f64(vi + 2 * LANES + l);
-						const float64x2_t pr = vaddq_f64(v1r, v2r), pi = vaddq_f64(v1i, v2i);
-						const float64x2_t mr = vmulq_n_f64(vsubq_f64(v1r, v2r), s3);
-						const float64x2_t mi = vmulq_n_f64(vsubq_f64(v1i, v2i), s3);
-						const float64x2_t hr = vaddq_f64(v0r, vmulq_n_f64(pr, c3)), hi = vaddq_f64(v0i, vmulq_n_f64(pi, c3));
-						vst1q_f64(dr + l, vaddq_f64(v0r, pr));         vst1q_f64(di + l, vaddq_f64(v0i, pi));
-						vst1q_f64(dr + q + l, vsubq_f64(hr, mi));      vst1q_f64(di + q + l, vaddq_f64(hi, mr));
-						vst1q_f64(dr + 2 * q + l, vaddq_f64(hr, mi));  vst1q_f64(di + 2 * q + l, vsubq_f64(hi, mr));
-					}
-#else
-					for (int l = 0; l < LANES; l++) {
-						const double pr = vr[LANES + l] + vr[2 * LANES + l], pi = vi[LANES + l] + vi[2 * LANES + l];
-						const double mr = s3 * (vr[LANES + l] - vr[2 * LANES + l]), mi = s3 * (vi[LANES + l] - vi[2 * LANES + l]);
-						const double hr = vr[l] + c3 * pr, hi = vi[l] + c3 * pi;
-						dr[l] = vr[l] + pr;      di[l] = vi[l] + pi;
-						dr[q + l] = hr - mi;     di[q + l] = hi + mr;
-						dr[2 * q + l] = hr + mi; di[2 * q + l] = hi - mr;
-					}
-#endif
-				} else {
-					// odd: pair a with r - a, so that cosines act on sums and sines on differences
-					memcpy(dr, vr, LANES * sizeof(double));
-					memcpy(di, vi, LANES * sizeof(double));
-					for (int a = 1; a <= h; a++)
-						for (int l = 0; l < LANES; l++) {
-							const double xr = vr[a * LANES + l], xi = vi[a * LANES + l];
-							const double zr = vr[(r - a) * LANES + l], zi = vi[(r - a) * LANES + l];
-							sr[a * LANES + l] = xr + zr; sr[(r - a) * LANES + l] = xr - zr;
-							si[a * LANES + l] = xi + zi; si[(r - a) * LANES + l] = xi - zi;
-							dr[l] += xr + zr;
-							di[l] += xi + zi;
-						}
-					for (int k = 1; k <= h; k++) {
-#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-						float64x2_t cr[4], ci[4], er[4], ei[4];
-						for (int v = 0; v < 4; v++) {
-							cr[v] = vld1q_f64(vr + 2 * v); ci[v] = vld1q_f64(vi + 2 * v);
-							er[v] = vdupq_n_f64(0); ei[v] = vdupq_n_f64(0);
-						}
-						for (int a = 1; a <= h; a++) {
-							const int j = a * k % r * (n / r);
-							const double c = p->w[2 * j], s = sgn * p->w[2 * j + 1];
-							const double *restrict tr = sr + a * LANES, *restrict ti = si + a * LANES;
-							const double *restrict fr = sr + (r - a) * LANES, *restrict fi = si + (r - a) * LANES;
-							for (int v = 0; v < 4; v++) {
-								cr[v] = vaddq_f64(cr[v], vmulq_n_f64(vld1q_f64(tr + 2 * v), c));
-								ci[v] = vaddq_f64(ci[v], vmulq_n_f64(vld1q_f64(ti + 2 * v), c));
-								er[v] = vaddq_f64(er[v], vmulq_n_f64(vld1q_f64(fr + 2 * v), s));
-								ei[v] = vaddq_f64(ei[v], vmulq_n_f64(vld1q_f64(fi + 2 * v), s));
-							}
-						}
-						for (int v = 0; v < 4; v++) {
-							vst1q_f64(dr + (size_t)k * q + 2 * v, vsubq_f64(cr[v], ei[v]));
-							vst1q_f64(di + (size_t)k * q + 2 * v, vaddq_f64(ci[v], er[v]));
-							vst1q_f64(dr + (size_t)(r - k) * q + 2 * v, vaddq_f64(cr[v], ei[v]));
-							vst1q_f64(di + (size_t)(r - k) * q + 2 * v, vsubq_f64(ci[v], er[v]));
-						}
-#else
-						double cr[LANES], ci[LANES], er[LANES] = { 0 }, ei[LANES] = { 0 };
-						memcpy(cr, vr, sizeof(cr));
-						memcpy(ci, vi, sizeof(ci));
-						for (int a = 1; a <= h; a++) {
-							const int j = a * k % r * (n / r);
-							const double c = p->w[2 * j], s = sgn * p->w[2 * j + 1];
-							const double *restrict tr = sr + a * LANES, *restrict ti = si + a * LANES;
-							const double *restrict fr = sr + (r - a) * LANES, *restrict fi = si + (r - a) * LANES;
-							for (int l = 0; l < LANES; l++) {
-								cr[l] += c * tr[l]; ci[l] += c * ti[l];
-								er[l] += s * fr[l]; ei[l] += s * fi[l];
-							}
-						}
-						for (int l = 0; l < LANES; l++) {
-							dr[(size_t)k * q + l] = cr[l] - ei[l];       di[(size_t)k * q + l] = ci[l] + er[l];
-							dr[(size_t)(r - k) * q + l] = cr[l] + ei[l]; di[(size_t)(r - k) * q + l] = ci[l] - er[l];
-						}
-#endif
-					}
-				}
-			}
-		double *x = ar; ar = br; br = x;
-		x = ai; ai = bi; bi = x;
-		L = Lp; M = Mp;
-	}
-	if (ar != re) {
-		memcpy(re, ar, (size_t)n * LANES * sizeof(double));
-		memcpy(im, ai, (size_t)n * LANES * sizeof(double));
-	}
+	fft_base(p, re, im, sgn, t);
 }
 
 sc_fft *sc_fft_create(const int d[3]) {
@@ -229,32 +89,203 @@ void sc_fft_free(sc_fft *f) {
 
 size_t sc_fft_bins(const sc_fft *f) { return (size_t)f->d[0] * (size_t)f->d[1] * (size_t)(f->d[2] / 2 + 1); }
 
-typedef struct { const sc_fft *f; const double *x; double *re, *im, *y; int axis; double sgn; } fft_ctx;
+// fwd, inv: axis 0 transforms forward, then (fn) is applied, then inverse; from sre, sim when they are set.
+typedef struct {
+	const sc_fft *f; const double *x; double *re, *im, *y; int axis; double sgn;
+	int fwd, inv; const double *sre, *sim; sc_spectral fn; void *arg;
+	const double *dot_with; double *dot_out;
+} fft_ctx;
 
-// Axes 0 and 1. Unit: the plane of the other two axes.
+// Axes 0 and 1. Unit: one (plane, lane-block) pair, so 16 threads stay balanced even for small d[1].
 static void cross_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const fft_ctx *c = (const fft_ctx *)arg;
 	const plan *p = &c->f->ax[c->axis];
-	const int n = p->n, nb = c->f->d[2] / 2 + 1;
+	const int n = p->n, nb = c->f->d[2] / 2 + 1, nblk = (nb + LANES - 1) / LANES;
 	const size_t row = (size_t)nb, plane = row * (size_t)c->f->d[1];
 	const size_t step = c->axis ? row : plane, unit = c->axis ? plane : row;
 	double *lr = (double *)ws, *li = lr + (size_t)n * LANES, *t = li + (size_t)n * LANES;
-	for (size_t u = i0; u < i1; u++)
-		for (int b = 0; b < nb; b += LANES) {
-			const int m = nb - b < LANES ? nb - b : LANES;
-			double *re = c->re + u * unit + b, *im = c->im + u * unit + b;
-			if (m < LANES) memset(lr, 0, 2 * (size_t)n * LANES * sizeof(double));
-			for (int j = 0; j < n; j++) {
-				memcpy(lr + j * LANES, re + (size_t)j * step, (size_t)m * sizeof(double));
-				memcpy(li + j * LANES, im + (size_t)j * step, (size_t)m * sizeof(double));
+	for (size_t idx = i0; idx < i1; idx++) {
+		const size_t u = idx / (size_t)nblk;
+		const int b = (int)(idx % (size_t)nblk) * LANES;
+		const int m = nb - b < LANES ? nb - b : LANES;
+		double *re = c->re + u * unit + b, *im = c->im + u * unit + b;
+		const double *sr = c->sre ? c->sre + u * unit + b : re, *si = c->sim ? c->sim + u * unit + b : im;
+		if (m < LANES) memset(lr, 0, 2 * (size_t)n * LANES * sizeof(double));
+		for (int j = 0; j < n; j++) {
+			memcpy(lr + j * LANES, sr + (size_t)j * step, (size_t)m * sizeof(double));
+			memcpy(li + j * LANES, si + (size_t)j * step, (size_t)m * sizeof(double));
+		}
+		if (!c->fn) fft_lanes(p, lr, li, c->sgn, t);
+		else { // axis 0: the spectrum is complete here
+			if (c->fwd) fft_lanes(p, lr, li, -1.0, t);
+			c->fn(c->arg, (int)u, b, m, lr, li);
+			if (c->inv) fft_lanes(p, lr, li, 1.0, t);
+		}
+		for (int j = 0; j < n; j++) {
+			memcpy(re + (size_t)j * step, lr + j * LANES, (size_t)m * sizeof(double));
+			memcpy(im + (size_t)j * step, li + j * LANES, (size_t)m * sizeof(double));
+		}
+	}
+}
+
+#ifdef SC_AVX2
+SC_AVX2_FN static inline void transpose4x4_pd(__m256d *r0, __m256d *r1, __m256d *r2, __m256d *r3) {
+	const __m256d t0 = _mm256_unpacklo_pd(*r0, *r1), t1 = _mm256_unpackhi_pd(*r0, *r1);
+	const __m256d t2 = _mm256_unpacklo_pd(*r2, *r3), t3 = _mm256_unpackhi_pd(*r2, *r3);
+	*r0 = _mm256_permute2f128_pd(t0, t2, 0x20);
+	*r1 = _mm256_permute2f128_pd(t1, t3, 0x20);
+	*r2 = _mm256_permute2f128_pd(t0, t2, 0x31);
+	*r3 = _mm256_permute2f128_pd(t1, t3, 0x31);
+}
+
+// Fast 4x4 AVX2 pack/unpack for full blocks of 2 * LANES = 16 real rows.
+SC_AVX2_FN static void real_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const fft_ctx *c = (const fft_ctx *)arg;
+	const plan *p = &c->f->ax[2];
+	const int n = p->n, nb = n / 2 + 1;
+	const size_t rows = (size_t)c->f->d[0] * (size_t)c->f->d[1];
+	const double norm = 1.0 / ((double)rows * n);
+	const __m256d vnorm = _mm256_set1_pd(norm);
+	double *lr = (double *)ws, *li = lr + (size_t)n * LANES, *t = li + (size_t)n * LANES;
+	for (size_t u = i0; u < i1; u++) {
+		const size_t base_r = u * 2 * LANES;
+		const int full = base_r + 2 * LANES <= rows;
+		if (!full) memset(lr, 0, 2 * (size_t)n * LANES * sizeof(double));
+		if (c->x && full) {
+			const double *a0 = c->x + base_r * (size_t)n;
+			for (int blk = 0; blk < 2; blk++) {
+				const int loff = blk * 4;
+				const double *r0 = a0 + (size_t)(2 * loff + 0) * (size_t)n, *i0p = r0 + n;
+				const double *r1 = a0 + (size_t)(2 * loff + 2) * (size_t)n, *i1p = r1 + n;
+				const double *r2 = a0 + (size_t)(2 * loff + 4) * (size_t)n, *i2p = r2 + n;
+				const double *r3 = a0 + (size_t)(2 * loff + 6) * (size_t)n, *i3p = r3 + n;
+				int j = 0;
+				for (; j + 4 <= n; j += 4) {
+					__m256d a = _mm256_loadu_pd(r0 + j), b = _mm256_loadu_pd(r1 + j), g = _mm256_loadu_pd(r2 + j), d = _mm256_loadu_pd(r3 + j);
+					transpose4x4_pd(&a, &b, &g, &d);
+					_mm256_storeu_pd(lr + (j + 0) * LANES + loff, a); _mm256_storeu_pd(lr + (j + 1) * LANES + loff, b);
+					_mm256_storeu_pd(lr + (j + 2) * LANES + loff, g); _mm256_storeu_pd(lr + (j + 3) * LANES + loff, d);
+					a = _mm256_loadu_pd(i0p + j); b = _mm256_loadu_pd(i1p + j); g = _mm256_loadu_pd(i2p + j); d = _mm256_loadu_pd(i3p + j);
+					transpose4x4_pd(&a, &b, &g, &d);
+					_mm256_storeu_pd(li + (j + 0) * LANES + loff, a); _mm256_storeu_pd(li + (j + 1) * LANES + loff, b);
+					_mm256_storeu_pd(li + (j + 2) * LANES + loff, g); _mm256_storeu_pd(li + (j + 3) * LANES + loff, d);
+				}
+				for (; j < n; j++) {
+					lr[j * LANES + loff + 0] = r0[j]; lr[j * LANES + loff + 1] = r1[j]; lr[j * LANES + loff + 2] = r2[j]; lr[j * LANES + loff + 3] = r3[j];
+					li[j * LANES + loff + 0] = i0p[j]; li[j * LANES + loff + 1] = i1p[j]; li[j * LANES + loff + 2] = i2p[j]; li[j * LANES + loff + 3] = i3p[j];
+				}
 			}
-			fft_lanes(p, lr, li, c->sgn, t);
-			for (int j = 0; j < n; j++) {
-				memcpy(re + (size_t)j * step, lr + j * LANES, (size_t)m * sizeof(double));
-				memcpy(im + (size_t)j * step, li + j * LANES, (size_t)m * sizeof(double));
+		} else {
+			for (int l = 0; l < LANES; l++) {
+				const size_t r0 = base_r + 2 * (size_t)l;
+				if (r0 >= rows) break;
+				const int two = r0 + 1 < rows;
+				if (c->x) {
+					const double *a = c->x + r0 * (size_t)n;
+					for (int j = 0; j < n; j++) lr[j * LANES + l] = a[j];
+					if (two) for (int j = 0; j < n; j++) li[j * LANES + l] = a[n + j];
+				} else {
+					const double *ar = c->re + r0 * (size_t)nb, *ai = c->im + r0 * (size_t)nb;
+					for (int k = 0; k < nb; k++) {
+						const double xr = ar[k], xi = ai[k], zr = two ? ar[nb + k] : 0, zi = two ? ai[nb + k] : 0;
+						if (k) { lr[(n - k) * LANES + l] = xr + zi; li[(n - k) * LANES + l] = zr - xi; }
+						lr[k * LANES + l] = xr - zi;
+						li[k * LANES + l] = xi + zr;
+					}
+				}
 			}
 		}
+		fft_avx2(p, lr, li, c->sgn, t);
+		double udot = 0;
+		if (!c->x && full) {
+			double *y0 = c->y + base_r * (size_t)n;
+			const double *w0 = c->dot_with ? c->dot_with + base_r * (size_t)n : NULL;
+			__m256d dacc0 = _mm256_setzero_pd(), dacc1 = _mm256_setzero_pd();
+			for (int blk = 0; blk < 2; blk++) {
+				const int loff = blk * 4;
+				double *r0 = y0 + (size_t)(2 * loff + 0) * (size_t)n, *i0p = r0 + n;
+				double *r1 = y0 + (size_t)(2 * loff + 2) * (size_t)n, *i1p = r1 + n;
+				double *r2 = y0 + (size_t)(2 * loff + 4) * (size_t)n, *i2p = r2 + n;
+				double *r3 = y0 + (size_t)(2 * loff + 6) * (size_t)n, *i3p = r3 + n;
+				int j = 0;
+				for (; j + 4 <= n; j += 4) {
+					__m256d a = _mm256_mul_pd(_mm256_loadu_pd(lr + (j + 0) * LANES + loff), vnorm);
+					__m256d b = _mm256_mul_pd(_mm256_loadu_pd(lr + (j + 1) * LANES + loff), vnorm);
+					__m256d g = _mm256_mul_pd(_mm256_loadu_pd(lr + (j + 2) * LANES + loff), vnorm);
+					__m256d d = _mm256_mul_pd(_mm256_loadu_pd(lr + (j + 3) * LANES + loff), vnorm);
+					transpose4x4_pd(&a, &b, &g, &d);
+					_mm256_storeu_pd(r0 + j, a); _mm256_storeu_pd(r1 + j, b); _mm256_storeu_pd(r2 + j, g); _mm256_storeu_pd(r3 + j, d);
+					if (w0) {
+						const double *wr = w0 + (size_t)(2 * loff) * (size_t)n;
+						dacc0 = _mm256_fmadd_pd(_mm256_loadu_pd(wr + j), a, dacc0);
+						dacc1 = _mm256_fmadd_pd(_mm256_loadu_pd(wr + 2 * (size_t)n + j), b, dacc1);
+						dacc0 = _mm256_fmadd_pd(_mm256_loadu_pd(wr + 4 * (size_t)n + j), g, dacc0);
+						dacc1 = _mm256_fmadd_pd(_mm256_loadu_pd(wr + 6 * (size_t)n + j), d, dacc1);
+					}
+					a = _mm256_mul_pd(_mm256_loadu_pd(li + (j + 0) * LANES + loff), vnorm);
+					b = _mm256_mul_pd(_mm256_loadu_pd(li + (j + 1) * LANES + loff), vnorm);
+					g = _mm256_mul_pd(_mm256_loadu_pd(li + (j + 2) * LANES + loff), vnorm);
+					d = _mm256_mul_pd(_mm256_loadu_pd(li + (j + 3) * LANES + loff), vnorm);
+					transpose4x4_pd(&a, &b, &g, &d);
+					_mm256_storeu_pd(i0p + j, a); _mm256_storeu_pd(i1p + j, b); _mm256_storeu_pd(i2p + j, g); _mm256_storeu_pd(i3p + j, d);
+					if (w0) {
+						const double *wi = w0 + (size_t)(2 * loff + 1) * (size_t)n;
+						dacc0 = _mm256_fmadd_pd(_mm256_loadu_pd(wi + j), a, dacc0);
+						dacc1 = _mm256_fmadd_pd(_mm256_loadu_pd(wi + 2 * (size_t)n + j), b, dacc1);
+						dacc0 = _mm256_fmadd_pd(_mm256_loadu_pd(wi + 4 * (size_t)n + j), g, dacc0);
+						dacc1 = _mm256_fmadd_pd(_mm256_loadu_pd(wi + 6 * (size_t)n + j), d, dacc1);
+					}
+				}
+				for (; j < n; j++) {
+					const double vr0 = lr[j * LANES + loff + 0] * norm, vr1 = lr[j * LANES + loff + 1] * norm, vr2 = lr[j * LANES + loff + 2] * norm, vr3 = lr[j * LANES + loff + 3] * norm;
+					const double vi0 = li[j * LANES + loff + 0] * norm, vi1 = li[j * LANES + loff + 1] * norm, vi2 = li[j * LANES + loff + 2] * norm, vi3 = li[j * LANES + loff + 3] * norm;
+					r0[j] = vr0; r1[j] = vr1; r2[j] = vr2; r3[j] = vr3;
+					i0p[j] = vi0; i1p[j] = vi1; i2p[j] = vi2; i3p[j] = vi3;
+					if (w0) {
+						const double *wb = w0 + (size_t)(2 * loff) * (size_t)n;
+						udot += wb[j] * vr0 + wb[n + j] * vi0 + wb[2 * n + j] * vr1 + wb[3 * n + j] * vi1
+						      + wb[4 * n + j] * vr2 + wb[5 * n + j] * vi2 + wb[6 * n + j] * vr3 + wb[7 * n + j] * vi3;
+					}
+				}
+			}
+			if (w0) {
+				const __m256d s4 = _mm256_add_pd(dacc0, dacc1);
+				double tmp[2]; _mm_storeu_pd(tmp, _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1)));
+				udot += tmp[0] + tmp[1];
+			}
+		} else {
+			for (int l = 0; l < LANES; l++) {
+				const size_t r0 = base_r + 2 * (size_t)l;
+				if (r0 >= rows) break;
+				const int two = r0 + 1 < rows;
+				if (c->x) {
+					double *ar = c->re + r0 * (size_t)nb, *ai = c->im + r0 * (size_t)nb;
+					for (int k = 0; k < nb; k++) {
+						const int q = k ? n - k : 0;
+						const double xr = lr[k * LANES + l], xi = li[k * LANES + l], zr = lr[q * LANES + l], zi = li[q * LANES + l];
+						ar[k] = 0.5 * (xr + zr);
+						ai[k] = 0.5 * (xi - zi);
+						if (two) { ar[nb + k] = 0.5 * (xi + zi); ai[nb + k] = 0.5 * (zr - xr); }
+					}
+				} else {
+					double *restrict a = c->y + r0 * (size_t)n;
+					if (c->dot_with) {
+						const double *restrict w = c->dot_with + r0 * (size_t)n;
+						double s0 = 0, s1 = 0;
+						for (int j = 0; j < n; j++) { const double v = lr[j * LANES + l] * norm; a[j] = v; s0 += w[j] * v; }
+						if (two) for (int j = 0; j < n; j++) { const double v = li[j * LANES + l] * norm; a[n + j] = v; s1 += w[n + j] * v; }
+						udot += s0 + s1;
+					} else {
+						for (int j = 0; j < n; j++) a[j] = lr[j * LANES + l] * norm;
+						if (two) for (int j = 0; j < n; j++) a[n + j] = li[j * LANES + l] * norm;
+					}
+				}
+			}
+		}
+		if (c->dot_out) c->dot_out[u] = udot;
+	}
 }
+#endif
 
 // Axis 2. Unit: 2 * LANES real rows, transformed as LANES complex ones.
 static void real_task(size_t i0, size_t i1, void *arg, void *ws) {
@@ -285,6 +316,7 @@ static void real_task(size_t i0, size_t i1, void *arg, void *ws) {
 			}
 		}
 		fft_lanes(p, lr, li, c->sgn, t);
+		double udot = 0;
 		for (int l = 0; l < LANES; l++) {
 			const size_t r0 = u * 2 * LANES + 2 * (size_t)l;
 			if (r0 >= rows) break;
@@ -299,11 +331,20 @@ static void real_task(size_t i0, size_t i1, void *arg, void *ws) {
 					if (two) { ar[nb + k] = 0.5 * (xi + zi); ai[nb + k] = 0.5 * (zr - xr); }
 				}
 			} else {
-				double *a = c->y + r0 * (size_t)n;
-				for (int j = 0; j < n; j++) a[j] = lr[j * LANES + l] * norm;
-				if (two) for (int j = 0; j < n; j++) a[n + j] = li[j * LANES + l] * norm;
+				double *restrict a = c->y + r0 * (size_t)n;
+				if (c->dot_with) {
+					const double *restrict w = c->dot_with + r0 * (size_t)n;
+					double s0 = 0, s1 = 0;
+					for (int j = 0; j < n; j++) { const double v = lr[j * LANES + l] * norm; a[j] = v; s0 += w[j] * v; }
+					if (two) for (int j = 0; j < n; j++) { const double v = li[j * LANES + l] * norm; a[n + j] = v; s1 += w[n + j] * v; }
+					udot += s0 + s1;
+				} else {
+					for (int j = 0; j < n; j++) a[j] = lr[j * LANES + l] * norm;
+					if (two) for (int j = 0; j < n; j++) a[n + j] = li[j * LANES + l] * norm;
+				}
 			}
 		}
+		if (c->dot_out) c->dot_out[u] = udot;
 	}
 }
 
@@ -311,16 +352,49 @@ static int run(fft_ctx *c, int axis, sc_pool *p) {
 	const int *d = c->f->d;
 	const size_t ws = (2 * (size_t)d[axis] * LANES + work_size(&c->f->ax[axis])) * sizeof(double);
 	c->axis = axis;
-	if (axis == 2) return sc_parallel(p, ((size_t)d[0] * (size_t)d[1] + 2 * LANES - 1) / (2 * LANES), real_task, c, ws);
-	return sc_parallel(p, (size_t)d[1 - axis], cross_task, c, ws);
+	if (axis == 2) {
+		const size_t nu = ((size_t)d[0] * (size_t)d[1] + 2 * LANES - 1) / (2 * LANES);
+#ifdef SC_AVX2
+		if (sc_avx2()) return sc_parallel(p, nu, real_task_avx2, c, ws);
+#endif
+		return sc_parallel(p, nu, real_task, c, ws);
+	}
+	const size_t nblk = (size_t)((d[2] / 2 + 1 + LANES - 1) / LANES);
+	return sc_parallel(p, (size_t)d[1 - axis] * nblk, cross_task, c, ws);
 }
 
 int sc_rfft3(const sc_fft *f, const double *x, double *re, double *im, sc_pool *p) {
-	fft_ctx c = { f, x, re, im, NULL, 0, -1.0 };
+	fft_ctx c = { f, x, re, im, NULL, 0, -1.0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL };
 	return run(&c, 2, p) && run(&c, 1, p) && run(&c, 0, p);
 }
 
 int sc_irfft3(const sc_fft *f, double *re, double *im, double *x, sc_pool *p) {
-	fft_ctx c = { f, NULL, re, im, x, 0, 1.0 };
+	fft_ctx c = { f, NULL, re, im, x, 0, 1.0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL };
 	return run(&c, 0, p) && run(&c, 1, p) && run(&c, 2, p);
+}
+
+// The same values as the separate passes; the two transforms of axis 0 share one pass.
+int sc_fft_filter(const sc_fft *f, const double *x, double *re, double *im, sc_spectral fn, void *arg, double *y, double *dot, sc_pool *p) {
+	const size_t nu = ((size_t)f->d[0] * (size_t)f->d[1] + 2 * LANES - 1) / (2 * LANES);
+	double dbuf[2048];
+	double *du = dot ? (nu <= 2048 ? dbuf : SC_NEW(double, nu)) : NULL;
+	if (dot && !du) return 0;
+	fft_ctx a = { f, x, re, im, NULL, 0, -1.0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL };
+	fft_ctx b = { f, NULL, re, im, y, 0, 1.0, 1, 1, NULL, NULL, fn, arg, dot ? x : NULL, du };
+	const int ok = run(&a, 2, p) && run(&a, 1, p) && run(&b, 0, p) && (b.fn = NULL, run(&b, 1, p)) && run(&b, 2, p);
+	if (ok && dot) {
+		double sum = 0;
+		for (size_t u = 0; u < nu; u++) sum += du[u];
+		*dot = sum;
+	}
+	if (du && du != dbuf) free(du);
+	return ok;
+}
+
+int sc_irfft3_filter(const sc_fft *f, const double *sre, const double *sim, sc_spectral fn, void *arg, double *re, double *im, double *y, sc_pool *p) {
+	fft_ctx c = { f, NULL, re, im, y, 0, 1.0, 0, 1, sre, sim, fn, arg, NULL, NULL };
+	if (!run(&c, 0, p)) return 0;
+	c.fn = NULL;
+	c.sre = c.sim = NULL;
+	return run(&c, 1, p) && run(&c, 2, p);
 }

@@ -19,6 +19,13 @@ void NAME(sc_load)(const sc_series *s, int vol, const sc_geom *g, REAL *out) {
 	const double m = s->slope, b = s->inter;
 	// Common PE=j layout: fs[0] == 1, fs[2] == d0; tile 8x8 along (i, k) so reads hit consecutive cache lines.
 	if (s0 == 1 && s2 > 1) {
+#ifdef SC_AVX2
+		if (sizeof(REAL) == sizeof(float) && s2 == (size_t)d0 &&
+		    (s->datatype == 4 || s->datatype == 512) && sc_avx2()) {
+			load16(s, base, g, (float *)out);
+			return;
+		}
+#endif
 #define TILED(code, T) case code: { \
 		const T *data = (const T *)s->data + base; \
 		for (int j = 0; j < d1; j++) { \
@@ -50,6 +57,12 @@ void NAME(sc_store)(const sc_geom *g, const REAL *v, float *out) {
 	const int d0 = g->d[0], d1 = g->d[1], d2 = g->d[2];
 	const size_t s0 = g->fs[0], s1 = g->fs[1], s2 = g->fs[2];
 	if (s0 == 1 && s2 > 1) {
+#ifdef SC_AVX2
+		if (sizeof(REAL) == sizeof(float) && s2 == (size_t)d0 && sc_avx2()) {
+			store_f_avx2(g, (const float *)v, out);
+			return;
+		}
+#endif
 		for (int j = 0; j < d1; j++) {
 			float *slice = out + (size_t)j * s1;
 			for (int i0 = 0; i0 < d0; i0 += 8) {

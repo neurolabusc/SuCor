@@ -340,13 +340,17 @@ static FILE *open_text(const char *name) {
 	if (!f) die("cannot write %s", out_path(name));
 	return f;
 }
+static void close_text(FILE *f, const char *name) {
+	const int failed = ferror(f);
+	if (fclose(f) || failed) die("cannot write %s", out_path(name));
+}
 static void write_table(const char *name, const double *v, int rows, int cols, const char *fmt) {
 	FILE *f = open_text(name);
 	for (int i = 0; i < rows * cols; i++) {
 		fprintf(f, fmt, v[i]);
 		fputc((i + 1) % cols ? ' ' : '\n', f);
 	}
-	if (fclose(f)) die("cannot write %s", out_path(name));
+	close_text(f, name);
 }
 
 static void eddy_run(const sc_geom *g, const sc_image *img, const double *bvals, double *bvecs, const double *field, const double *affine,
@@ -421,7 +425,7 @@ static int main_eddy(int argc, char **argv) {
 		for (int j = 0; j < 4; j++) for (int v = 0; v < nt; v++) fprintf(f, "%-12.6f%c", aff[16 * v + 4 * i + j], v < nt - 1 ? ' ' : '\n');
 		fputs("# New slice\n", f);
 	}
-	if (fclose(f)) die("cannot write %s", o_aff);
+	close_text(f, o_aff);
 	sc_image_free(&img);
 	free(out);
 	free(field);
@@ -610,9 +614,10 @@ static int main_sucor(int argc, char **argv) {
 		write_series(&bi, &bi, o_bold, bi.s.nt, out, pool);
 		free(out);
 	} else {
+		const size_t max_nt = (size_t)(im[0].s.nt > im[1].s.nt ? im[0].s.nt : im[1].s.nt);
+		float *out = NEED(float, g.nv * max_nt); // reused across both arms to avoid a second 600 MB page-fault sweep
 		for (int i = 0; i < 2; i++) { // one series at a time, to hold one result
 			const int nt = im[i].s.nt;
-			float *out = NEED(float, g.nv * (size_t)nt);
 			note(i ? "correcting the PE- series" : "correcting the PE+ series");
 			if (eddy) {
 				double *f = NEED(double, g.nv), pre[16];
@@ -624,12 +629,12 @@ static int main_sucor(int argc, char **argv) {
 			} else {
 				check(sc_apply(&g, i && r.moved ? r.field_minus : r.field, i ? -1 : 1, cubic, 1, &im[i].s, pool, out));
 			}
+			free(im[i].nim->data); // input voxels are done; free before write buffers allocate
+			im[i].nim->data = NULL;
 			note("writing");
 			write_series(&im[i], &im[eddy ? 0 : i], o_ser[i], nt, out, pool);
-			free(out);
-			free(im[i].nim->data); // the header is still needed
-			im[i].nim->data = NULL;
 		}
+		free(out);
 	}
 	sc_result_free(&r);
 	for (int i = 0; i < 2; i++) sc_image_free(&im[i]);
@@ -644,5 +649,7 @@ int main(int argc, char **argv) {
 		for (char *p = argv[i]; *p; p++) if (*p == '\\') *p = '/';
 #endif
 	nifti_gz_level = 1; // as nibabel: level 6 is 1.7 times slower for 3% smaller files
+	const char *simd = getenv("SUCOR_SIMD"); // sse2: not AVX2, even where the processor has it
+	if (simd && !strcmp(simd, "sse2")) sc_simd(0);
 	return argc > 1 && !strcmp(argv[1], "eddy") ? main_eddy(argc - 1, argv + 1) : main_sucor(argc, argv);
 }

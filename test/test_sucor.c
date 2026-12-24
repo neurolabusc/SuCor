@@ -1,5 +1,6 @@
 // test_sucor.c -- checks that need no reference: known distortions are
 // recovered, invariants hold, and results do not depend on the thread count.
+// On x86 with AVX2 all of it runs twice, the second time with SSE2 alone.
 #include <stdio.h>
 
 #include "sc_core.h"
@@ -31,7 +32,58 @@ static double bump(double x, double y, double z) {
 	return 2.5 * exp(-(x * x + y * y + z * z) / 0.25) - 0.5 * x;
 }
 
-int main(void) {
+// Exercise both tile tails, scaling, signedness and a nonzero volume offset for PE=j.
+static void load16_test(void) {
+	enum { X = 13, Y = 11, Z = 3, N = X * Y * Z };
+	const int shape[3] = { X, Y, Z };
+	sc_geom g;
+	sc_geom_init(&g, shape, vox, 1);
+	uint16_t raw[2 * N];
+	float out[N], stored[N];
+	for (int i = 0; i < 2 * N; i++) raw[i] = (uint16_t)(i * 7919);
+	for (int sign = 0; sign <= 1; sign++) for (int scale = 0; scale <= 1; scale++) {
+		const sc_series s = { raw, sign ? 4 : 512, scale ? 0.45502403378486633 : 1, scale ? -1234.567 : 0, 2 };
+		sc_load_f(&s, 1, &g, out);
+		sc_store_f(&g, out, stored);
+		int errors = 0;
+		for (int x = 0; x < X; x++) for (int z = 0; z < Z; z++) for (int y = 0; y < Y; y++) {
+			const int u = raw[N + x + X * (y + Y * z)];
+			const int v = sign && u >= 32768 ? u - 65536 : u;
+			const float expected = (float)(v * s.slope + s.inter);
+			errors += out[(x * Z + z) * Y + y] != expected;
+			errors += stored[x + X * (y + Y * z)] != expected;
+		}
+		check(sign ? (scale ? "scaled int16 load/store" : "int16 load/store")
+		           : (scale ? "scaled uint16 load/store" : "uint16 load/store"), errors, 0);
+	}
+}
+
+static void boundary_tests(void) {
+	// A halved PE axis can have length one. Both remaining passes then have unit stride.
+	const int d[3] = { 2, 9, 1 }, order[3] = { 0, 1, 2 };
+	const double both[3] = { 0, 1, 1 }, rows[3] = { 0, 1, 0 };
+	float x[18], y[18], tmp[18];
+	for (int i = 0; i < 18; i++) x[i] = y[i] = (float)(i * i);
+	check("singleton PE, fused Gaussian", !sc_gauss_f(x, tmp, d, both, order, SC_REFLECT, NULL) ||
+	      !sc_gauss_f(y, tmp, d, rows, order, SC_REFLECT, NULL) || memcmp(x, y, sizeof(x)), 0);
+
+	// A float32 absolute coordinate rounds this subvoxel displacement to zero.
+	enum { N = 2 * 2 * 136 };
+	const int shape[3] = { 2, 136, 2 };
+	const double I[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, coef[4] = { 0 };
+	sc_geom g;
+	sc_geom_init(&g, shape, vox, 1);
+	float raw[N] = { 0 }, fg[2 * N] = { 0 }, out[N];
+	raw[129] = 1;
+	fg[128] = 0x1p-20f;
+	sc_joint_resample(&g, raw, fg, I, coef, NULL, out);
+	check("small PE displacement at voxel 128", fabs(out[128] - fg[128]), 0);
+	check("reject overflowing GP matrix before allocation", sc_gp_weights(NULL, NULL, NULL, 65536, NULL, NULL), 0);
+}
+
+static void suite(void) {
+	load16_test();
+	boundary_tests();
 	sc_geom g;
 	sc_pool *one = sc_pool_create(1), *four = sc_pool_create(4);
 	uint64_t seed = 1;
@@ -250,6 +302,59 @@ int main(void) {
 	free(truth);
 	sc_pool_free(one);
 	sc_pool_free(four);
+}
+
+static void identity_filter(void *arg, int j, int k, int m, double *re, double *im) {
+	(void)arg; (void)j; (void)k; (void)m; (void)re; (void)im;
+}
+
+// Filters and FFTs do the same operations at any vector width: the same bits.
+static void widths(void) {
+	enum { N0 = 20, N1 = 27, N2 = 35 };
+	const int d[3] = { N0, N1, N2 }, order[3] = { 0, 1, 2 };
+	const double sigma[3] = { 1.5, 0.7, 2.2 };
+	const size_t nv = (size_t)N0 * N1 * N2;
+	double *v = SC_NEW(double, 8 * nv), *t = v + 2 * nv, *re = t + nv, *im = re + 2 * nv, *x = im + 2 * nv;
+	float *f = SC_NEW(float, 4 * nv), *ft = f + 2 * nv;
+	uint64_t seed = 3;
+	sc_fft *fft = sc_fft_create(d);
+	const size_t nb = sc_fft_bins(fft);
+	for (size_t i = 0; i < nv; i++) v[i] = v[nv + i] = noise(&seed), f[i] = f[nv + i] = (float)noise(&seed), x[i] = noise(&seed);
+	for (int level = 1; level >= 0; level--) {
+		sc_simd(level);
+		sc_gauss_d(v + (1 - level) * nv, t, d, sigma, order, SC_REFLECT, NULL);
+		sc_gauss_f(f + (1 - level) * nv, ft, d, sigma, order, SC_NEAREST, NULL);
+		sc_rfft3(fft, x, re + (1 - level) * nb, im + (1 - level) * nb, NULL);
+	}
+	sc_simd(1);
+	check("Gaussian, double: AVX2 differs from SSE2", memcmp(v, v + nv, nv * sizeof(double)) != 0, 0);
+	check("Gaussian, float: AVX2 differs from SSE2", memcmp(f, f + nv, nv * sizeof(float)) != 0, 0);
+	check("FFT: AVX2 differs from SSE2", memcmp(re, re + nb, nb * sizeof(double)) != 0 || memcmp(im, im + nb, nb * sizeof(double)) != 0, 0);
+	double dot[2], *filtered = SC_NEW(double, 2 * nv);
+	for (int level = 0; level <= 1; level++) {
+		sc_simd(level);
+		check("FFT filter completed", !sc_fft_filter(fft, x, re, im, identity_filter, NULL, filtered + level * nv, dot + level, NULL), 0);
+	}
+	double norm = 0;
+	for (size_t i = 0; i < nv; i++) norm += x[i] * x[i];
+	check("identity FFT filter dot", fabs(dot[0] - norm) / norm, 1e-13);
+	check("filtered FFT output across widths", memcmp(filtered, filtered + nv, nv * sizeof(double)) != 0, 0);
+	check("filtered FFT dot relative difference", fabs(dot[0] - dot[1]) / dot[0], 1e-13);
+	free(filtered);
+	sc_fft_free(fft);
+	free(v);
+	free(f);
+}
+
+int main(void) {
+	suite();
+	if (sc_simd(-1)) {
+		puts("SSE2 instead of AVX2");
+		widths();
+		sc_simd(0);
+		suite();
+		sc_simd(1);
+	}
 	printf(fails ? "%d FAILED\n" : "all passed\n", fails);
 	return fails != 0;
 }

@@ -53,6 +53,18 @@ def main(pe):
 
         plus = write("sub-1_dir-PA_epi", a, dict(PhaseEncodingDirection=letter, TotalReadoutTime=0.05))
         minus = write("sub-1_dir-AP_epi", b, dict(PhaseEncodingDirection=letter + "-", TotalReadoutTime=0.05))
+        if pe == 0:
+            for cls in (nib.Nifti1Image, nib.Nifti2Image):
+                bad = t / "bad-rank.nii"
+                nib.save(cls(a.astype(np.int16), affine), bad)
+                header = cls.header_class
+                with bad.open("r+b") as f:
+                    hdr = header.from_fileobj(f)
+                    hdr["dim"][0] = 8
+                    f.seek(0)
+                    f.write(hdr.binaryblock)
+                result = run(bad, minus, "--out_dir", t / "bad")
+                check(f"{cls.__name__} invalid rank rejected", result.returncode > 0 and "cannot read" in result.stderr)
         # scaled integers; its metadata is inherited from a less specific sidecar
         bold = write("sub-1_task-rest_run-1_bold", np.stack([b, 0.9 * b, 1.1 * b], -1) * 0.37, None, np.uint16, slope=True)
         (t / "sub-1_task-rest_bold.json").write_text('{"PhaseEncodingDirection": "%s-", "TotalReadoutTime": 0.04}' % letter)

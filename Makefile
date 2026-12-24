@@ -7,9 +7,14 @@ CFLAGS  ?= -Wall -Wextra -Wshadow
 # Without fused multiply-adds, decisions that hang on the last bit fall as in DIPY:
 # ties in Stage 2, voxels on the border of the grid in the rigid fit. Costs up to 4%.
 override CFLAGS += -std=gnu99 $(OPT) -ffp-contract=off
-ZLIB    ?= -lz  # a zlib-compatible zlib-ng (path to its libz.a) writes faster
-LDLIBS  = $(ZLIB) -lm -lpthread
 B       ?= build
+ZLIB    ?= -lz  # a zlib-compatible zlib-ng (path to its libz.a) reads and writes faster
+# or ZLIBNG=<build folder of zlib-ng, configured with -DZLIB_COMPAT=ON>: its libz.a and headers
+ifdef ZLIBNG
+ZLIB    = $(ZLIBNG)/libz.a
+$(B)/nifti_io.o $(B)/sc_nii.o: override CFLAGS += -I$(ZLIBNG)
+endif
+LDLIBS  = $(ZLIB) -lm -lpthread
 EXE      = $(if $(filter Windows_NT,$(OS)),.exe)
 CLI     ?= bin/sucor$(EXE)
 

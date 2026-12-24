@@ -1,7 +1,89 @@
 // sc_linalg.c -- small dense linear algebra, row-major.
 #include "sc_core.h"
+#include "sc_simd.h"
+
+#ifdef SC_AVX2
+SC_AVX2_FN static int cholesky_avx2(double *A, int n) {
+	for (int j = 0; j < n; j++) {
+		double *Lj = A + (size_t)j * (size_t)n;
+		for (int i = 0; i < j; i++) {
+			const double *Li = A + (size_t)i * (size_t)n;
+			__m256d acc = _mm256_setzero_pd();
+			int k = 0;
+			for (; k + 4 <= i; k += 4)
+				acc = _mm256_add_pd(acc, _mm256_mul_pd(_mm256_loadu_pd(Lj + k), _mm256_loadu_pd(Li + k)));
+			__m128d sum2 = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
+			double tmp[2]; _mm_storeu_pd(tmp, sum2);
+			double s = Lj[i] - (tmp[0] + tmp[1]);
+			for (; k < i; k++) s -= Lj[k] * Li[k];
+			Lj[i] = s / Li[i];
+		}
+		__m256d acc = _mm256_setzero_pd();
+		int k = 0;
+		for (; k + 4 <= j; k += 4) {
+			const __m256d v = _mm256_loadu_pd(Lj + k);
+			acc = _mm256_add_pd(acc, _mm256_mul_pd(v, v));
+		}
+		__m128d sum2 = _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1));
+		double tmp[2]; _mm_storeu_pd(tmp, sum2);
+		double s = Lj[j] - (tmp[0] + tmp[1]);
+		for (; k < j; k++) s -= Lj[k] * Lj[k];
+		if (!(s > 0)) return 0;
+		Lj[j] = sqrt(s);
+	}
+	return 1;
+}
+
+SC_AVX2_FN static void chol_inverse_avx2(const double *L, int n, double *inv) {
+	const size_t N = (size_t)n;
+	memset(inv, 0, N * N * sizeof(double));
+	for (int i = 0; i < n; i++) {
+		double *Ti = inv + (size_t)i * N;
+		const double *Li = L + (size_t)i * N;
+		Ti[i] = 1;
+		for (int k = 0; k < i; k++) {
+			const double f = Li[k];
+			const __m256d vf = _mm256_set1_pd(f);
+			const double *Tk = inv + (size_t)k * N;
+			int j = 0;
+			for (; j + 4 <= k + 1; j += 4)
+				_mm256_storeu_pd(Ti + j, _mm256_sub_pd(_mm256_loadu_pd(Ti + j), _mm256_mul_pd(vf, _mm256_loadu_pd(Tk + j))));
+			for (; j <= k; j++) Ti[j] -= f * Tk[j];
+		}
+		const double inv_diag = 1.0 / Li[i];
+		const __m256d vd = _mm256_set1_pd(inv_diag);
+		int j = 0;
+		for (; j + 4 <= i + 1; j += 4) _mm256_storeu_pd(Ti + j, _mm256_mul_pd(_mm256_loadu_pd(Ti + j), vd));
+		for (; j <= i; j++) Ti[j] *= inv_diag;
+	}
+	// T^T * T: row-oriented outer accumulation Oi[0..i] = sum_{k=i}^{n-1} T[k][i] * T[k][0..i]
+	// Since rows above i are already overwritten, update Oi in place starting from k = i.
+	for (int i = 0; i < n; i++) {
+		double *Oi = inv + (size_t)i * N;
+		const double tii = Oi[i];
+		const __m256d vtii = _mm256_set1_pd(tii);
+		int j = 0;
+		for (; j + 4 <= i + 1; j += 4) _mm256_storeu_pd(Oi + j, _mm256_mul_pd(vtii, _mm256_loadu_pd(Oi + j)));
+		for (; j <= i; j++) Oi[j] *= tii;
+		for (int k = i + 1; k < n; k++) {
+			const double *Tk = inv + (size_t)k * N;
+			const double tki = Tk[i];
+			const __m256d vt = _mm256_set1_pd(tki);
+			j = 0;
+			for (; j + 4 <= i + 1; j += 4)
+				_mm256_storeu_pd(Oi + j, _mm256_add_pd(_mm256_loadu_pd(Oi + j), _mm256_mul_pd(vt, _mm256_loadu_pd(Tk + j))));
+			for (; j <= i; j++) Oi[j] += tki * Tk[j];
+		}
+	}
+	for (int i = 0; i < n; i++)
+		for (int j = 0; j < i; j++) inv[(size_t)j * N + (size_t)i] = inv[(size_t)i * N + (size_t)j];
+}
+#endif
 
 int sc_cholesky(double *A, int n) {
+#ifdef SC_AVX2
+	if (sc_avx2()) return cholesky_avx2(A, n);
+#endif
 	for (int j = 0; j < n; j++) {
 		double *Lj = A + (size_t)j * (size_t)n;
 		for (int i = 0; i < j; i++) {
@@ -19,6 +101,9 @@ int sc_cholesky(double *A, int n) {
 }
 
 void sc_chol_inverse(const double *L, int n, double *inv) {
+#ifdef SC_AVX2
+	if (sc_avx2()) { chol_inverse_avx2(L, n, inv); return; }
+#endif
 	const size_t N = (size_t)n;
 	// inv first holds T = L^-1, by rows; then T^t T
 	memset(inv, 0, N * N * sizeof(double));

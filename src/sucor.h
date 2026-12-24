@@ -2,7 +2,7 @@
 // A C port of DIPY's dipy.align.sucor and dipy.align.sucor_eddy.
 //
 // Images are plain buffers in NIfTI order (first axis fastest). The library
-// does no file I/O, prints nothing and, but for an open GPU, keeps no global state.
+// does no file I/O, prints nothing and, but for an open GPU and sc_simd, keeps no global state.
 
 #ifndef SUCOR_H
 #define SUCOR_H
@@ -21,6 +21,11 @@ typedef enum { SC_OK = 0, SC_ERR_ARG, SC_ERR_DATA, SC_ERR_MEM, SC_ERR_GPU } sc_s
 typedef struct sc_pool sc_pool;
 sc_pool *sc_pool_create(int nthreads); // < 1: all processors
 void sc_pool_free(sc_pool *p);
+
+// x86-64: 1 if AVX2 and FMA are used, as when the processor has them; 0 for SSE2 alone (always elsewhere).
+// sc_simd(0) forces SSE2 for the whole process, sc_simd(1) returns to the default; sc_simd(-1) only reports.
+// Fused multiply-adds round once, so results differ from SSE2 in the last bits, as they do on ARM.
+int sc_simd(int level);
 
 // Volume grid. Internally every volume is "PE-last": the phase-encoding axis is
 // contiguous and the other two keep their order, slowest first.
