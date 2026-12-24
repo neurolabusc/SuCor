@@ -1,0 +1,434 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DIPY’s SuCor · WebAssembly port</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/SuCorLogo-DO7pp2k5.svg">
+  <script type="module" crossorigin src="./assets/index-DYXd0ivk.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-BdiN6JLY.css">
+</head>
+<body>
+  <header>
+    <img src="./assets/SuCorLogo-DO7pp2k5.svg" alt="SuCor">
+    <select id="source" aria-label="Source" title="Source" disabled>
+      <optgroup label="Examples">
+        <option value="single">Example · Single DWI</option>
+        <option value="reverse">Example · DWI + reverse b0</option>
+        <option value="pair" selected>Example · DWI + reverse DWI</option>
+      </optgroup>
+      <optgroup label="Your files">
+        <option value="choose-single">Choose single DWI…</option>
+        <option value="choose-pair">Choose pair…</option>
+      </optgroup>
+      <option value="local" hidden>My scans</option>
+    </select>
+    <select id="series" disabled aria-label="Displayed series"></select>
+    <div class="switch" role="group" aria-label="Compare images">
+      <button id="original" aria-pressed="true">Original</button>
+      <button id="corrected" aria-pressed="false" disabled>Corrected</button>
+    </div>
+    <button id="compare" disabled title="Show corrected" aria-label="Show corrected"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-switch-horizontal"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M16 3l4 4l-4 4" />
+  <path d="M10 7l10 0" />
+  <path d="M8 13l-4 4l4 4" />
+  <path d="M4 17l9 0" />
+</svg></button>
+    <div class="space"></div>
+    <button id="run" disabled><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-player-play"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M7 4v16l13 -8l-13 -8" />
+</svg><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-player-stop"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M5 7a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2l0 -10" />
+</svg><span>Run SuCor</span></button>
+    <button id="download" disabled title="Download results (.zip)" aria-label="Download results"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-download"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2 -2v-2" />
+  <path d="M7 11l5 5l5 -5" />
+  <path d="M12 4l0 12" />
+</svg></button>
+    <span class="divider"></span>
+    <select id="view" aria-label="View">
+      <option value="3">Multiplanar</option>
+      <option value="0">Axial</option>
+      <option value="1">Coronal</option>
+      <option value="2">Sagittal</option>
+      <option value="4">3D render</option>
+    </select>
+    <button id="more" popovertarget="options" title="View options and guide" aria-label="View options and guide"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-dots"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M4 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+  <path d="M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+  <path d="M18 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0" />
+</svg></button>
+  </header>
+  <div id="options" popover>
+    <div id="mobileView"></div>
+    <fieldset id="space">
+      <legend>Slice space</legend>
+      <label><input type="radio" name="space" value="image">Image</label>
+      <label><input type="radio" name="space" value="world" checked>World</label>
+    </fieldset>
+    <button id="crosshair" aria-pressed="true"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-focus-2"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M11.5 12a.5 .5 0 1 0 1 0a.5 .5 0 1 0 -1 0" fill="currentColor" />
+  <path d="M5 12a7 7 0 1 0 14 0a7 7 0 1 0 -14 0" />
+  <path d="M12 3l0 2" />
+  <path d="M3 12l2 0" />
+  <path d="M12 19l0 2" />
+  <path d="M19 12l2 0" />
+</svg>Crosshair</button>
+    <button id="reset"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-rotate-2"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M15 4.55a8 8 0 0 0 -6 14.9m0 -4.45v5h-5" />
+  <path d="M18.37 7.16l0 .01" />
+  <path d="M13 19.94l0 .01" />
+  <path d="M16.84 18.37l0 .01" />
+  <path d="M19.37 15.1l0 .01" />
+  <path d="M19.94 11l0 .01" />
+</svg>Reset view</button>
+    <button id="guide"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-help-circle"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+  <path d="M12 16v.01" />
+  <path d="M12 13a2 2 0 0 0 .914 -3.782a1.98 1.98 0 0 0 -2.414 .483" />
+</svg>Quick guide</button>
+    <button id="aboutBtn"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-info-circle"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" />
+  <path d="M12 9h.01" />
+  <path d="M11 12h1v4h1" />
+</svg>About SuCor</button>
+  </div>
+  <main>
+    <canvas id="scan" aria-label="Interactive MRI slices and 3D view"></canvas>
+    <div id="empty">Loading demo scans…</div>
+    <div id="status" role="status" hidden></div>
+  </main>
+  <footer>
+    <div class="controls">
+      <button id="prev" aria-label="Previous volume" title="Previous volume"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-player-skip-back"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M20 5v14l-12 -7l12 -7" />
+  <path d="M4 5l0 14" />
+</svg></button>
+      <button id="play" aria-label="Play" title="Play"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-player-play"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M7 4v16l13 -8l-13 -8" />
+</svg><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-player-pause"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M6 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12" />
+  <path d="M14 6a1 1 0 0 1 1 -1h2a1 1 0 0 1 1 1v12a1 1 0 0 1 -1 1h-2a1 1 0 0 1 -1 -1l0 -12" />
+</svg></button>
+      <button id="next" aria-label="Next volume" title="Next volume"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-player-skip-forward"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M4 5v14l12 -7l-12 -7" />
+  <path d="M20 5l0 14" />
+</svg></button>
+      <label for="seek">Vol <b id="number">–</b> <span id="total"></span></label>
+    </div>
+    <div class="plot" title="Voxel signal across volumes · Drag to seek">
+      <canvas id="trace" aria-hidden="true"></canvas>
+      <input type="range" id="seek" min="1" max="1" value="1" aria-label="Volume">
+    </div>
+    <div id="info">
+      <strong id="filename"></strong><span id="weight"></span><span id="dims"></span><span id="voxel"></span>
+    </div>
+  </footer>
+  <dialog id="manager" aria-labelledby="inputTitle">
+    <div class="row"><h2 id="inputTitle">Input series</h2><button id="clear">Clear all</button></div>
+    <p id="description"></p>
+    <div id="items"></div>
+    <p>Select each DWI together with its matching .bval, .bvec and, if available, .json files, or choose their folder. Check the phase encoding before running.</p>
+    <div class="row imports">
+      <button id="open"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-file-plus"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M14 3v4a1 1 0 0 0 1 1h4" />
+  <path d="M17 21h-10a2 2 0 0 1 -2 -2v-14a2 2 0 0 1 2 -2h7l5 5v11a2 2 0 0 1 -2 2" />
+  <path d="M12 11l0 6" />
+  <path d="M9 14l6 0" />
+</svg>NIfTI or DICOM files</button>
+      <button id="folder"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-folder-plus"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M12 19h-7a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2h4l3 3h7a2 2 0 0 1 2 2v3.5" />
+  <path d="M16 19h6" />
+  <path d="M19 16v6" />
+</svg>Choose folder</button>
+    </div>
+    <input type="file" id="files" multiple hidden>
+    <input type="file" id="directory" webkitdirectory multiple hidden>
+    <p id="message" role="status"></p>
+    <div class="row bottom">
+      <button id="cancel">Cancel</button>
+      <button id="done">Use scans</button>
+    </div>
+  </dialog>
+  <template id="item">
+    <div class="item">
+      <svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-stack-2"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M12 4l-8 4l8 4l8 -4l-8 -4" />
+  <path d="M4 12l8 4l8 -4" />
+  <path d="M4 16l8 4l8 -4" />
+</svg>
+      <span><strong></strong><small></small></span>
+      <select class="pe" aria-label="Phase encoding" title="Phase encoding in NIfTI axes">
+        <option value="">PE?</option>
+        <option>i</option><option>i-</option><option>j</option><option>j-</option><option>k</option><option>k-</option>
+      </select>
+      <button class="remove" title="Remove series"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-x"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M18 6l-12 12" />
+  <path d="M6 6l12 12" />
+</svg></button>
+    </div>
+  </template>
+  <dialog id="chooser" aria-labelledby="chooseTitle">
+    <h2 id="chooseTitle">Choose input series</h2>
+    <p>Select a DWI first, then its opposite phase-encoded series if required.</p>
+    <form method="dialog">
+      <label for="first">DWI series</label><select id="first"></select>
+      <label id="other" for="second">Reverse series</label><select id="second"></select>
+      <div class="row bottom"><button value="cancel">Cancel</button><button value="use">Use selected</button></div>
+    </form>
+  </dialog>
+  <dialog id="about" aria-labelledby="aboutTitle">
+    <form method="dialog"><button aria-label="Close About"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-x"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M18 6l-12 12" />
+  <path d="M6 6l12 12" />
+</svg></button></form>
+    <h2 id="aboutTitle">About SuCor</h2>
+    <p>Sreekar Chigurupati and Eleftherios Garyfallidis developed SuCor to correct susceptibility distortion in MRI. The <a href="https://github.com/dipy/dipy/pull/4343" target="_blank" rel="noopener">DIPY team's Python implementation</a> is the reference.</p>
+    <p>This demo runs a <a href="https://www.npmjs.com/package/@dipy/sucor" target="_blank" rel="noopener">WebAssembly port</a> of DIPY's motion, eddy-current and susceptibility correction routines. dcm2niix converts DICOM files and NiiVue displays the scans. Your images stay in this browser.</p>
+    <h3>Original paper</h3>
+    <p>Sreekar Chigurupati and Eleftherios Garyfallidis (2026).
+      <a href="https://arxiv.org/abs/2603.16758" target="_blank" rel="noopener">SuCor: Susceptibility Distortion Correction via Parameter-Free and Self-Regularized Optimal Transport</a>. arXiv:2603.16758.</p>
+  </dialog>
+  <dialog id="help" aria-labelledby="guideTitle">
+    <form method="dialog"><button aria-label="Close guide"><svg aria-hidden="true"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+  class="icon icon-tabler icons-tabler-outline icon-tabler-x"
+>
+  <path stroke="none" d="M0 0h24v24H0z" fill="none" />
+  <path d="M18 6l-12 12" />
+  <path d="M6 6l12 12" />
+</svg></button></form>
+    <h2 id="guideTitle">Using SuCor</h2>
+    <p>Choose an example or open your own files from Source. Use the series menu to switch, add or clear inputs. DICOM files are converted locally with dcm2niix.</p>
+    <p><b>Paired DWI</b> needs two 4D scans. <b>DWI + reverse b0</b> uses one 4D scan and a single opposite b0. Both need matching grids, readout times and opposite phase encoding, such as j and j-.</p>
+    <p><b>Single DWI</b> corrects eddy currents and motion only. Motion estimates may be less stable without a susceptibility field.</p>
+    <p>SuCor infers the correction from the scans. Click a slice to sample its signal, scroll to move through slices, or drag the timeline to change volumes. After correction, switch between Original and Corrected at the same volume.</p>
+    <p>In the … menu, Image follows the scan’s voxel grid. World aligns slices with the anatomical axes defined by the NIfTI transform. This only changes the view.</p>
+    <p>Download the ZIP for corrected NIfTI images, rotated gradients and available maps or transforms. In file names, plus is the first scan and minus the second. The field is relative to the first. Processing stays in this tab.</p>
+  </dialog>
+</body>
+</html>
