@@ -31,6 +31,28 @@ void sc_add_b0(const sc_series *s, size_t nv, const double *v, double *sum, int 
 	}
 }
 
+// Element-wise passes over a volume, in parallel: each element as the serial loop would compute it.
+enum { M_CLIP2, M_SCALE, M_GAIN, M_SUM, M_FLOAT, M_FLOAT_POS };
+typedef struct { int op; const double *a, *b; double *x, *y, f; } emap;
+static void map_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const emap *m = (const emap *)arg;
+	const double *a = m->a, *b = m->b;
+	double *x = m->x, *y = m->y;
+	(void)ws;
+	switch (m->op) {
+	case M_CLIP2: for (size_t i = i0; i < i1; i++) { x[i] = sc_max(a[i], 0); y[i] = sc_max(b[i], 0); } break;
+	case M_SCALE: for (size_t i = i0; i < i1; i++) x[i] = a[i] * m->f; break;
+	case M_GAIN: for (size_t i = i0; i < i1; i++) { x[i] *= exp(-0.5 * a[i]); y[i] *= exp(0.5 * a[i]); } break;
+	case M_SUM: for (size_t i = i0; i < i1; i++) x[i] = a[i] + b[i]; break;
+	case M_FLOAT: for (size_t i = i0; i < i1; i++) x[i] = (double)(float)a[i]; break;
+	case M_FLOAT_POS: for (size_t i = i0; i < i1; i++) x[i] = x[i] > 0 ? (double)(float)x[i] : 0; break;
+	}
+}
+static void map(sc_pool *p, size_t n, int op, const double *a, const double *b, double *x, double *y, double f) {
+	emap m = { op, a, b, x, y, f };
+	sc_parallel(p, n, map_task, &m, 0);
+}
+
 void sc_opts_default(sc_opts *o) { *o = (sc_opts){ 1.5, 1, 1, 1, 1.0, 0 }; }
 
 void sc_result_free(sc_result *r) {
@@ -40,13 +62,8 @@ void sc_result_free(sc_result *r) {
 	memset(r, 0, sizeof(*r));
 }
 
-static double sc_head_threshold(const double *v, size_t n) {
-	double *t = SC_NEW(double, n);
-	if (!t) return NAN;
-	memcpy(t, v, n * sizeof(double));
-	const double thr = 0.075 * sc_percentile(t, n, 99);
-	free(t);
-	return thr;
+static double sc_head_threshold(const double *v, size_t n, sc_pool *p) {
+	return 0.075 * sc_percentile_of(v, n, 99, p);
 }
 
 // M = diag(left) A diag(right), with the axes in PE-last order.
@@ -68,9 +85,9 @@ sc_status sc_minus_to_plus(const sc_geom *g, const double A[16], double *vol, sc
 	double M[16], *t = SC_NEW(double, g->nv);
 	if (!t) return SC_ERR_MEM;
 	voxel_affine(g, A, M);
-	for (size_t i = 0; i < g->nv; i++) t[i] = (double)(float)vol[i];
+	map(pool, g->nv, M_FLOAT, vol, NULL, t, NULL, 0);
 	const int ok = sc_spline_affine(t, g->d, M, 1, vol, pool);
-	for (size_t i = 0; i < g->nv; i++) vol[i] = vol[i] > 0 ? (double)(float)vol[i] : 0; // cubic overshoot
+	map(pool, g->nv, M_FLOAT_POS, NULL, NULL, vol, NULL, 0); // cubic overshoot
 	free(t);
 	return ok ? SC_OK : SC_ERR_MEM;
 }
@@ -90,8 +107,8 @@ static sc_status align(const sc_geom *g, const double *a, const double *b, sc_po
 	double *buf = (double *)calloc(3 * g->nv, sizeof(double));
 	if (!buf) return SC_ERR_MEM;
 	double *ac = buf, *bc = buf + g->nv, *f = bc + g->nv, c[3] = { 0, 0, 0 }, center[3];
-	for (size_t i = 0; i < g->nv; i++) { ac[i] = sc_max(a[i], 0); bc[i] = sc_max(b[i], 0); }
-	const double thr = sc_head_threshold(ac, g->nv);
+	map(pool, g->nv, M_CLIP2, a, b, ac, bc, 0);
+	const double thr = sc_head_threshold(ac, g->nv, pool);
 	size_t n = 0, q = 0;
 	for (int i = 0; i < g->d[0]; i++)
 		for (int j = 0; j < g->d[1]; j++)
@@ -121,7 +138,7 @@ static sc_status estimate(const sc_geom *g, const double *a, const double *b, co
 	sc_status st = SC_ERR_MEM;
 	if (buf && valid) {
 		double *ac = buf, *bc = buf + g->nv, *f0 = bc + g->nv;
-		for (size_t i = 0; i < g->nv; i++) { ac[i] = sc_max(a[i], 0); bc[i] = sc_max(b[i], 0); }
+		map(pool, g->nv, M_CLIP2, a, b, ac, bc, 0);
 		// moveaxis(..., pe, -1).reshape(-1, n) leaves strided lines only for C-order PE=i.
 		const int contiguous = g->ax[2] == 0 ? nifti_inputs : 2;
 		st = sc_column_ot((int)g->nline, g->d[2], ac, bc, contiguous, pool, f0, valid);
@@ -156,7 +173,7 @@ sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_o
 	st = SC_ERR_MEM;
 	if (!sc_pullback(&h, ca, f, 1, 0, ca, pool) || !sc_pullback(&h, cb, f, -1, 0, cb, pool)) goto done;
 	for (size_t i = 0; i < h.nv; i++) tmp[i] = 0.5 * (ca[i] + cb[i]);
-	double thr = sc_head_threshold(tmp, h.nv);
+	double thr = sc_head_threshold(tmp, h.nv, pool);
 	if (isnan(thr)) goto done;
 	for (size_t i = 0; i < h.nv; i++) m[i] = tmp[i] > thr;
 	if (!sc_erode(m, h.d, 3)) goto done;
@@ -172,8 +189,8 @@ sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_o
 
 	double *sum = SC_NEW(double, g->nv), ss = 0;
 	if (!sum) goto done;
-	for (size_t i = 0; i < g->nv; i++) sum[i] = a[i] + b[i];
-	thr = sc_head_threshold(sum, g->nv);
+	map(pool, g->nv, M_SUM, a, b, sum, NULL, 0);
+	thr = sc_head_threshold(sum, g->nv, pool);
 	size_t n = 0;
 	for (size_t i = 0; i < g->nv; i++) if (sum[i] > thr) { ss += log_gain[i] * log_gain[i]; n++; }
 	free(sum);
@@ -211,7 +228,7 @@ sc_status sc_estimate(const sc_geom *g, const double *plus, const double *minus,
 	double *a = buf, *b = a + nv, *lg = b + nv;
 	memcpy(a, plus, bytes);
 	if (ratio == 1) memcpy(b, minus, bytes);
-	else for (size_t i = 0; i < nv; i++) b[i] = minus[i] * ratio;
+	else map(pool, nv, M_SCALE, minus, NULL, b, NULL, ratio);
 	if (o->align) {
 		if ((st = align(g, a, b, pool, r))) goto fail;
 		if (r->moved && (st = sc_minus_to_plus(g, r->A, b, pool))) goto fail;
@@ -220,10 +237,7 @@ sc_status sc_estimate(const sc_geom *g, const double *plus, const double *minus,
 	const int nifti_inputs = r->moved ? 1 : 2;
 	if (o->gain) {
 		if ((st = sc_gain(g, a, b, o, pool, lg, &r->rms_log_gain, nifti_inputs))) goto fail;
-		for (size_t i = 0; i < nv; i++) {
-			a[i] *= exp(-0.5 * lg[i]);
-			b[i] *= exp(0.5 * lg[i]);
-		}
+		map(pool, nv, M_GAIN, lg, NULL, a, b, 0);
 	}
 	if ((st = estimate(g, a, b, o, pool, r->field, o->gain ? 0 : nifti_inputs))) goto fail;
 	st = SC_ERR_MEM;

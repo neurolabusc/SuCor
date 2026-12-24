@@ -50,6 +50,7 @@ int sc_erode(unsigned char *m, const int d[3], int iterations);
 double sc_mad_sd_f(double *x, size_t n, sc_pool *p);
 double sc_mad_sd(double *x, size_t n, sc_pool *p); // normal-scaled; overwrites x
 double sc_percentile(double *x, size_t n, double q);
+double sc_percentile_of(const double *x, size_t n, double q, sc_pool *p); // leaves x as it is; NAN without memory
 
 // ---- sc_linalg.c
 int sc_cholesky(double *A, int n);                                // lower, in place
@@ -120,12 +121,13 @@ double *sc_minus_field(const sc_geom *g, const double A[16], const double *field
 // ---- sc_apply.c
 void sc_load_f(const sc_series *s, int vol, const sc_geom *g, float *pe_last);
 void sc_store_f(const sc_geom *g, const float *pe_last, float *out);
+sc_status sc_mean_b0(const sc_series *s, const sc_geom *g, const int *vols, int nvols, sc_pool *pool, double *out);
 int sc_pullback(const sc_geom *g, const double *vol, const double *field, int sign, int cubic, double *out, sc_pool *pool); // may be in place
 
 // ---- sc_eddy.c
 // Leave-one-out prediction W S of n volumes. G: covariance of a voxel sample.
 // hyper: angle and b-value scales, noise, mix; fitted unless hyper[0] > 0.
-int sc_gp_weights(const double *G, const double *bvals, const double *bvecs, int n, double hyper[4], double *W);
+int sc_gp_weights(const double *G, const double *bvals, const double *bvecs, int n, double hyper[4], double *W, sc_pool *p);
 int sc_gp_predict(const double *W, const float *S, int n, size_t nm, sc_pool *p, float *Y);
 int sc_fit_motion(const sc_geom *g, const float *moving, const float *fixed, const int d[3], const double affine[16], double A[16]);
 int sc_fit_eddy(const sc_geom *g, const float *acq, const float *pred, double coef[4]);

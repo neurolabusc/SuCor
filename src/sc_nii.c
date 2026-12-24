@@ -1,4 +1,11 @@
 // sc_nii.c -- NIfTI files and BIDS sidecars.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 #include <dirent.h>
 #include <pthread.h>
 #include <zlib.h>
@@ -274,7 +281,7 @@ typedef struct {
 	uLong *crc;
 	FILE *fp;
 	pthread_mutex_t mtx;  // of cbuf, next, writing and failed
-	size_t next;
+	size_t first, next;
 	int writing, failed;
 } gz_ctx;
 
@@ -302,6 +309,7 @@ static void gz_deliver(gz_ctx *g, size_t c, unsigned char *buf) {
 
 static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
 	gz_ctx *g = (gz_ctx *)arg;
+	i0 += g->first; i1 += g->first;
 	z_stream zs;
 	memset(&zs, 0, sizeof(zs));
 	// runs only: twice as fast as matching strings; files are 5% smaller (diffusion) to 5% larger (fMRI)
@@ -333,7 +341,7 @@ static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
 			zs.next_out = out;
 			zs.avail_out = (uInt)cap;
 			const int flush = c + 1 == g->nchunks ? Z_FINISH : Z_FULL_FLUSH, rc = deflate(&zs, flush);
-			ok = flush == Z_FINISH ? rc == Z_STREAM_END : (rc == Z_OK && zs.avail_in == 0);
+			ok = flush == Z_FINISH ? rc == Z_STREAM_END : (rc == Z_OK && zs.avail_in == 0 && zs.avail_out > 0);
 			g->clen[c] = (size_t)zs.total_out;
 		}
 		if (!ok) { free(out); out = NULL; }
@@ -361,8 +369,26 @@ static int write_gz_parallel(nifti_image *w, const char *path, const float *v, s
 	int ok = g.cbuf && g.clen && g.ulen && g.crc && pthread_mutex_init(&g.mtx, NULL) == 0;
 	if (ok) {
 		const unsigned char ghdr[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, level == 1 ? 4 : 0, 3 };
-		g.fp = fopen(path, "wb");
-		ok = g.fp && fwrite(ghdr, 1, 10, g.fp) == 10 && sc_parallel(pool, nchunks, gz_chunk_task, &g, 352 + chunk_vox * bpe) && !g.failed;
+		// Keep any existing output intact until the complete member is closed.
+		char *tmp = SC_NEW(char, plen + sizeof(".tmp.XXXXXX"));
+		if (tmp) {
+			memcpy(tmp, path, plen);
+			memcpy(tmp + plen, ".tmp.XXXXXX", sizeof(".tmp.XXXXXX"));
+#ifdef _WIN32
+			if (_mktemp_s(tmp, plen + sizeof(".tmp.XXXXXX")) == 0) g.fp = fopen(tmp, "wbx");
+#else
+			const int fd = mkstemp(tmp);
+			if (fd >= 0 && !(g.fp = fdopen(fd, "wb"))) { close(fd); remove(tmp); }
+#endif
+		}
+		ok = g.fp && fwrite(ghdr, 1, 10, g.fp) == 10;
+		// Bound the queue even if disk writes stall behind compression.
+		while (ok && g.first < nchunks) {
+			const size_t batch = nchunks - g.first < 32 ? nchunks - g.first : 32;
+			ok = sc_parallel(pool, batch, gz_chunk_task, &g, 352 + chunk_vox * bpe)
+			     && !g.failed && g.next == g.first + batch;
+			g.first += batch;
+		}
 		if (ok) {
 			uLong total_crc = crc32(0L, Z_NULL, 0);
 			size_t total_len = 0;
@@ -377,8 +403,16 @@ static int write_gz_parallel(nifti_image *w, const char *path, const float *v, s
 			};
 			ok = fwrite(gtrl, 1, 8, g.fp) == 8;
 		}
-		if (g.fp && fclose(g.fp) != 0) ok = 0;
-		if (g.fp && !ok) remove(path);
+		if (g.fp) {
+			if (fclose(g.fp) != 0) ok = 0;
+#ifdef _WIN32
+			if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+			if (ok) ok = rename(tmp, path) == 0;
+#endif
+			if (!ok) remove(tmp);
+		}
+		free(tmp);
 		pthread_mutex_destroy(&g.mtx);
 	}
 	if (g.cbuf) for (size_t c = 0; c < nchunks; c++) free(g.cbuf[c]);

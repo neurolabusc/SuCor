@@ -175,8 +175,8 @@ function choose(entries, slots) {
   dlg.returnValue = ''
   dlg.showModal()
   return new Promise(resolve => {
-    dlg.onclose = () => resolve(dlg.returnValue !== 'use' ? [] :
-      [entries[first.value], ...(second.value && second.value !== first.value ? [entries[second.value]] : [])])
+    dlg.addEventListener('close', () => resolve(dlg.returnValue !== 'use' ? [] :
+      [entries[first.value], ...(second.value && second.value !== first.value ? [entries[second.value]] : [])]), { once: true })
   })
 }
 
@@ -229,13 +229,14 @@ $('run').onclick = () => {
       if (data.progress) return status('SuCor · ' + data.progress + '…')
       finish()
       if (data.error) return status(data.error, true)
-      result = data.result
-      refresh()
       try {
-        for (const [i, s] of scans.entries()) {
-          const pixels = i ? result.minus : result.plus
-          if (pixels) s.corrected = outputVolume(scans[0], s, pixels, s.stem + '_corrected')
-        }
+        const corrected = scans.map((s, i) => {
+          const pixels = i ? data.result.minus : data.result.plus
+          return pixels ? outputVolume(scans[0], s, pixels, s.stem + '_corrected') : null
+        })
+        scans.forEach((s, i) => { s.corrected = corrected[i] })
+        result = data.result
+        refresh()
       } catch (e) { return status(e.message, true) }
       if (!scans[+$('series').value].corrected) $('series').value = '0'
       display(true)

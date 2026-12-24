@@ -20,6 +20,10 @@ make                                                              # builds bin/s
 
 Phase-encoding axis, polarity and readout times come from BIDS sidecars, else from options. Corrected series keep the datatype of their input, with a new scale factor. 64-bit types, `--float` and `sucor eddy` write float32. Existing files are replaced only with `--force`, and inputs never. `--uncertainty` adds maps of where the result can be trusted.
 
+For field estimation, SuCor first scales the second reference to match the first reference’s total positive signal. It then estimates a smooth gain map after alignment. These adjustments affect the fit and leave the source series on their original intensity scales. `--skip_harmonize_gain` (C option `gain = 0`, JavaScript `gain: false`) disables both steps.
+
+Paired `--eddy` requires two 4D series. Each reference averages the volumes with b-values strictly below the minimum across both series plus 100 s/mm². Unscaled float32 inputs accumulate in float32 to match DIPY.
+
 Like DIPY, it does not replace outlier slices or correct motion within a volume, which FSL `eddy` can. Images whose sidecars give the same polarity are refused.
 
 Prefer `--eddy` with a pair to `sucor eddy` alone. Without a field, motion estimates can be unstable: on the DiffusionBench `dwi` data, DIPY's own move by 3.6 mm when its random voxel sample changes, and this port's do too.
@@ -27,9 +31,9 @@ Prefer `--eddy` with a pair to `sucor eddy` alone. Without a field, motion estim
 ## Browser demo
 
 Run `cd html && bun install && bun run dev` and open [localhost:8092](http://localhost:8092/).
-The demo uses [@dipy/sucor](https://www.npmjs.com/package/@dipy/sucor) and downloads the 5 MiB DiffusionBench example on first use.
+The dev and build scripts fetch the 5 MiB DiffusionBench example if `benchmark/data/quick` is missing. Vite serves the samples locally. The local demo uses [@dipy/sucor](https://www.npmjs.com/package/@dipy/sucor).
 The hosted demo (`.github/workflows/pages.yml`) runs the module built from this repository instead. The npm version is pinned to `0.2.0-rc.0`, which predates the intensity-gain fix of [DIPY PR #4393](https://github.com/dipy/dipy/pull/4393), so a local demo can differ from the native program when the two scans differ in intensity scale.
-For eddy correction, select each DWI with its matching `.bval`, `.bvec` and optional `.json`, or choose their folder. Processing stays in the browser.
+The demo accepts a single DWI, a DWI with a reverse b0, or two DWIs. Use single-file NIfTI-1 images and select less than 2 GiB of files at a time. For paired scans, set opposite phase encoding on the same grid and include a volume with b < 100 in each DWI. A single reverse reference with a supplied `.bval` needs one value in [0, 100). If supplied for both scans, readout times must agree within 1%. Select each DWI with its matching `.bval`, `.bvec` and optional `.json`, or choose their folder. Processing stays in the browser.
 
 ## Native builds and comparisons
 
@@ -45,7 +49,7 @@ The port also uses both precisions. It stores the displacement field in double p
 
 On x86-64 the baseline is SSE2. The default build selects AVX2 kernels at runtime when the CPU supports both AVX2 and FMA. Set `SUCOR_SIMD=sse2` when running the CLI to force the baseline. Keep the Makefile's `-ffp-contract=off` and avoid global AVX2 flags. The unit tests require bitwise agreement for Gaussian filtering and FFT output across vector widths. Under AVX2, the filtered-FFT dot product, cubic-spline resampling, the fluid and Charbonnier solvers, the Cholesky factorization and the eddy fits can round differently, because they change the summation order, use explicit FMA or, for the Charbonnier weights, a refined reciprocal square root. On ARM64, the native build also fuses the FFT, the initial alignment and the rigid fits, and refines a reciprocal square root for the Charbonnier weights. For a fixed SIMD setting, changing the thread count must preserve results.
 
-The CLI buffers gzip reads and can compress output chunks in parallel while writing a single gzip member per `.nii.gz` file. On macOS it links a pinned [zlib-ng](https://github.com/zlib-ng/zlib-ng), built by `scripts/zlib-ng.sh` in `build/zlib-ng-universal`, and `ZLIB=-lz` selects the system zlib. Elsewhere the system zlib is the default, and `ZLIBNG` points at a zlib-ng build directory containing the compatibility headers and `libz.a`. The objects are rebuilt when the choice changes.
+The CLI buffers gzip reads and can compress output chunks in parallel while writing a single gzip member per `.nii.gz` file. Parallel writes stage up to 32 chunks of 2 MiB each and replace the destination only after closing a temporary file in the same directory. On POSIX these files start with owner-only permissions. Other outputs in the same run can already have been written if one fails. On macOS it links a pinned [zlib-ng](https://github.com/zlib-ng/zlib-ng), built by `scripts/zlib-ng.sh` in `build/zlib-ng-universal`, and `ZLIB=-lz` selects the system zlib. Elsewhere the system zlib is the default, and `ZLIBNG` points at a zlib-ng build directory containing the compatibility headers and `libz.a`. The objects are rebuilt when the choice changes.
 
 To compare the two on Linux, with a zlib-ng checkout at `../zlib-ng`, CMake and Python with NumPy installed, run
 
@@ -60,9 +64,13 @@ python3 test/bench_cli.py quick build/system/sucor build/compat/sucor --threads 
 
 On macOS, skip the two CMake commands and omit `ZLIBNG=build/zlib-ng`. On Linux and macOS, the script alternates build order and reports median elapsed time and maximum peak RSS over three runs per build by default. Timing includes paired `--eddy` file I/O. After each run it checks output filenames and SHA-256 hashes, decompressing gzip files first. Use the same SIMD setting for both builds. For the larger comparison, substitute `dwi` for `quick` in both commands.
 
-### Performance on Apple M4 Pro
+### Historical x86-64 measurements
 
-We ran paired `--eddy` correction on the [DiffusionBench](https://github.com/neurolabusc/DiffusionBench) `dwi` dataset (PA then AP, each 140 × 140 × 81 × 102) on macOS 27.3 with 48 GiB of RAM. The tables show median elapsed time and maximum memory use over three runs per configuration (five for the native program). RSS is the resident set size of the process. Memory figures use decimal GB.
+An earlier optimization pass based on `87817d9` timed paired `dwi --eddy` on EPYC Milan with GCC 16.2, 16 threads and automatic AVX2/FMA. Median elapsed time went from 4.51 to 4.16 s with zlib-ng and from 5.25 to 5.08 s with system zlib. Shared-VM noise was about 0.15 s. The system-zlib change is close to that noise level. These measurements predate further changes to the FFT, Gaussian filter, Charbonnier solver and eddy kernels.
+
+### Historical performance on Apple M4 Pro
+
+These timings predate the current DIPY pin and subsequent kernel changes. We ran paired `--eddy` correction on the [DiffusionBench](https://github.com/neurolabusc/DiffusionBench) `dwi` dataset (PA then AP, each 140 × 140 × 81 × 102) on macOS 27.3 with 48 GiB of RAM. The tables show median elapsed time and maximum memory use over three runs per configuration (five for the native program). RSS is the resident set size of the process. Memory figures use decimal GB.
 
 The command-line timings include startup, reading compressed NIfTI files and writing compressed outputs. We used `make release` (Apple Clang 21, arm64, zlib-ng) and DIPY's `dipy_correct_sucor` at `eb5a21688` (Python 3.13).
 
@@ -105,6 +113,8 @@ Pass typed arrays in NIfTI order. Import from `@dipy/sucor/threaded` for multipl
 `make WEBGPU=1 WGPU=<folder of wgpu-native>` adds `--device webgpu`. This experimental native backend handles Stage 4.
 
 ## Tests
+
+On x86-64 with AVX2 and FMA, `make test` runs both SIMD modes. The Python library checks use automatic dispatch in `build/libsucor.so` (override the path with `SUCOR_LIB`). The `SUCOR_SIMD` environment variable affects only the CLI.
 
 The native unit tests, sanitizer targets and Node tests need no datasets. Build the CLI with `make` before running `test/cli.py`. The parity target builds the shared library used by the envelope checks.
 
@@ -151,6 +161,10 @@ P=benchmark/ref/env/bin/python
 "$P" test/cli.py 0 1 2
 ```
 
+### What has been checked
+
+On x86-64 Linux, the working tree based on `87817d9` passed stage and standalone eddy parity on `quick` and `dwi` against DIPY `93ce41b62`, uncertainty and both envelopes on `quick`, and CLI phantoms on all three axes. Paired `quick --eddy` output matched at 1 and 16 threads within each of SSE2 and automatic AVX2 dispatch. GCC, Clang, LTO, zlib-ng and the ASan, UBSan and TSan unit suites passed.
+
 ### Remaining coverage gaps
 
 - Add real acquisitions with phase encoding along `i` and `k`. Real-data checks cover `j` only.
@@ -158,8 +172,8 @@ P=benchmark/ref/env/bin/python
 - Run the demo in the Safari application. We checked Chrome. An external reviewer reports that paired correction completes in Playwright's WebKit and Firefox.
 - Run the threaded build in a browser. The packed module is tested in Node, while `test/browser.html` and the demo use one thread.
 - Convert DICOM files successfully in the browser demo.
-- Run the current tree natively on x86-64 with AVX2, on Apple M1 (which lacks SME) and in the CI workflow.
-- `test/envelope.py eddy dwi` fails its motion check: ratio 1.49 against a limit of 1.25, also before the ARM64 optimization. An external reviewer measured 0.00112 mm RMS between C and DIPY on identical input, and found that unperturbed DIPY exceeds the same limit against its perturbed runs.
+- Run full `dwi` uncertainty and repeat the paired motion envelope below. Rerun ARM64 (including Apple M1 without SME), WebAssembly and CI after the latest changes. Earlier ARM64 and wasm32 syntax checks with stub headers do not establish runtime coverage.
+- An earlier paired `test/envelope.py eddy dwi` run failed its motion check with a ratio of 1.49 against a limit of 1.25. The check also failed before the ARM64 optimization. An external reviewer measured 0.00112 mm RMS between C and DIPY on identical input, and found that unperturbed DIPY exceeds the same limit against its perturbed runs.
 - Browser WebGPU remains untested. The native WebGPU target alone cannot establish browser coverage.
 
 ## Reference

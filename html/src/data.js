@@ -69,8 +69,11 @@ export async function readSeries(entry) {
   const affine = hdr.affine.flat()
   if (!affine.every(Number.isFinite)) throw Error(`Invalid image transform for ${stem}.`)
   let grad = nt > 1 ? await gradients(entry, nt) : null
-  if (!grad && entry.bval && !(Math.abs(Number((await entry.bval.text()).trim())) < 100))
-    throw Error('The reverse reference must be a b0.')
+  if (!grad && entry.bval) {
+    const value = (await entry.bval.text()).trim()
+    if (!value || !(Number(value) >= 0 && Number(value) < 100))
+      throw Error('The reverse reference must have one b-value from 0 to below 100.')
+  }
   const pe = json?.PhaseEncodingDirection ?? ''
   if (typeof pe !== 'string' || (pe && !/^[ijk]-?$/.test(pe))) throw Error(`Invalid PhaseEncodingDirection for ${stem}.`)
   const readout = json?.TotalReadoutTime

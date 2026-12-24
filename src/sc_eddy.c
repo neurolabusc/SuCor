@@ -93,7 +93,7 @@ static void gemm_sme_f32(const float *restrict Wt, const float *restrict S, floa
 
 // ---------------------------------------------------------------- prediction
 
-typedef struct { const double *G, *b, *dot; int n; double *A, *inv; } gp; // dot: cosines, < 0 without a direction
+typedef struct { const double *G, *b, *dot; int n; double *A, *inv; sc_pool *pool; } gp; // dot: cosines, < 0 without a direction
 
 static void gp_kernel(const gp *p, const double h[4], double *A) {
 	const int n = p->n;
@@ -131,15 +131,16 @@ static void gp_params(const double x[4], double h[4]) {
 }
 
 // Negative log marginal likelihood, the signal variance profiled out.
-static double gp_nll(const gp *p, const double x[4]) {
+// A and inv: n x n scratch.
+static double gp_nll(const gp *p, const double x[4], double *A, double *inv) {
 	const int n = p->n;
 	double h[4], tr = 0, logdet = 0;
 	gp_params(x, h);
-	gp_kernel(p, h, p->A);
-	if (!sc_cholesky(p->A, n)) return 1e12;
-	sc_chol_inverse(p->A, n, p->inv);
-	for (int i = 0; i < n * n; i++) tr += p->inv[i] * p->G[i];
-	for (int i = 0; i < n; i++) logdet += log(p->A[i * n + i]);
+	gp_kernel(p, h, A);
+	if (!sc_cholesky(A, n)) return 1e12;
+	sc_chol_inverse(A, n, inv);
+	for (int i = 0; i < n * n; i++) tr += inv[i] * p->G[i];
+	for (int i = 0; i < n; i++) logdet += log(A[i * n + i]);
 	return tr > 0 ? logdet + 0.5 * n * log(tr / n) : 1e12;
 }
 
@@ -153,15 +154,26 @@ static double dot4(const double *a, const double *b) { return a[0] * b[0] + a[1]
 
 typedef struct { double x[NP], g[NP], f; } point;
 
+// The point and its NP neighbors, each with its own pair of matrices after p->A.
+typedef struct { const gp *p; double x[NP + 1][NP], f[NP + 1]; } nll_job;
+static void nll_task(size_t i0, size_t i1, void *arg, void *ws) {
+	nll_job *j = (nll_job *)arg;
+	const size_t nn = (size_t)j->p->n * (size_t)j->p->n;
+	(void)ws;
+	for (size_t t = i0; t < i1; t++) {
+		double *A = j->p->pool ? j->p->A + 2 * t * nn : j->p->A;
+		j->f[t] = gp_nll(j->p, j->x[t], A, A + nn);
+	}
+}
+
 // Forward differences with SciPy's step, as in DIPY: on a flat stretch their error decides where the search ends.
 static void gp_grad(const gp *p, const double hi[NP], point *at) {
-	at->f = gp_nll(p, at->x);
-	for (int i = 0; i < NP; i++) {
-		double y[NP];
-		memcpy(y, at->x, sizeof(y));
-		y[i] += y[i] + 1e-8 > hi[i] ? -1e-8 : 1e-8;
-		at->g[i] = (gp_nll(p, y) - at->f) / (y[i] - at->x[i]);
-	}
+	nll_job j = { .p = p };
+	for (int t = 0; t <= NP; t++) memcpy(j.x[t], at->x, sizeof(at->x));
+	for (int i = 0; i < NP; i++) j.x[i + 1][i] += j.x[i + 1][i] + 1e-8 > hi[i] ? -1e-8 : 1e-8;
+	sc_parallel(p->pool, NP + 1, nll_task, &j, 0);
+	at->f = j.f[0];
+	for (int i = 0; i < NP; i++) at->g[i] = (j.f[i + 1] - at->f) / (j.x[i + 1][i] - at->x[i]);
 }
 
 typedef struct { double t, f, d; } probe; // step, value, slope
@@ -322,18 +334,26 @@ static void gp_fit(const gp *p, const double lo[NP], const double hi[NP], point 
 	}
 }
 
-// The GP kernels use signed matrix indices and three dense double matrices.
+// The GP kernels use signed matrix indices and at least three dense double matrices.
 static int gp_size_ok(int n) {
 	return n > 0 && n <= INT_MAX / n && (size_t)n <= SIZE_MAX / sizeof(double) / 3 / (size_t)n;
 }
 
-int sc_gp_weights(const double *G, const double *bvals, const double *bvecs, int n, double h[4], double *W) {
+int sc_gp_weights(const double *G, const double *bvals, const double *bvecs, int n, double h[4], double *W, sc_pool *pool) {
 	if (!gp_size_ok(n)) return 0;
 	const size_t nn = (size_t)n * (size_t)n;
-	double *buf = SC_NEW(double, 3 * nn);
+	// Fixed hyperparameters and serial fits need only one scratch pair.
+	// If all five likelihoods cannot fit at once, evaluate them serially.
+	double *buf = NULL;
+	if (!(h[0] > 0) && sc_pool_threads(pool) > 1)
+		buf = sc_alloc(nn, (1 + 2 * (NP + 1)) * sizeof(double));
+	if (!buf) {
+		pool = NULL;
+		buf = sc_alloc(nn, 3 * sizeof(double));
+	}
 	if (!buf) return 0;
 	double *dot = buf, m = 0, v = 0;
-	gp p = { G, bvals, dot, n, buf + nn, buf + 2 * nn };
+	gp p = { G, bvals, dot, n, buf + nn, buf + 2 * nn, pool };
 	for (int i = 0; i < n; i++)
 		for (int j = 0; j < n; j++) {
 			double c = 0, a = 0, b = 0;
@@ -666,7 +686,7 @@ typedef struct {
 	const unsigned char *lines; // that hold masked voxels
 	float *out, *Wt, *half;
 	double *W, *rot, *motion, *mean;
-	int first, last, *fail;
+	int first, last, check_finite, *fail;
 } eddy;
 
 // Rotation of a b-vector: transpose of the rotation of the volume, in the
@@ -723,7 +743,9 @@ static void volume_task(size_t i0, size_t i1, void *arg, void *wsv) {
 		sc_load_f(e->in, (int)v, g, raw);
 		memcpy(A, e->pre, sizeof(A));
 		if (e->first) {
-			for (size_t i = 0; i < g->nv; i++) if (!isfinite(raw[i])) { e->fail[v] = SC_ERR_DATA; return; }
+			if (e->check_finite) {
+				for (size_t i = 0; i < g->nv; i++) if (!isfinite(raw[i])) { e->fail[v] = SC_ERR_DATA; return; }
+			}
 			sc_pos_affine(g, A, one, one, M);
 			sc_joint_resample(g, raw, e->fg, M, none, NULL, cor);
 			if (!sc_half_f(cor, g->d, e->half + v * e->nh)) { e->fail[v] = 1; return; }
@@ -774,23 +796,41 @@ static void predict_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const eddy *e = (const eddy *)arg;
 	const size_t n = (size_t)e->in->nt;
 	float *S = (float *)ws, *Y = S + n * BLOCK;
+	struct { size_t off; int q0, len; } runs[BLOCK];
 	for (size_t b = i0; b < i1; b++) {
 		const size_t at = b * BLOCK, m = e->nm - at < BLOCK ? e->nm - at : BLOCK;
 		const int *idx = e->where + at;
+		int nr = 0;
+		for (size_t q = 0; q < m;) {
+			const size_t start = (size_t)idx[q];
+			size_t len = 1;
+			while (q + len < m && (size_t)idx[q + len] == start + len) len++;
+			runs[nr].off = start;
+			runs[nr].q0 = (int)q;
+			runs[nr].len = (int)len;
+			nr++;
+			q += len;
+		}
 		for (size_t v = 0; v < n; v++) {
 			const float *o = e->out + v * e->g->nv;
 			float *sv = S + v * BLOCK;
-			for (size_t q = 0; q < m; q++) sv[q] = o[idx[q]];
+			for (int r = 0; r < nr; r++) memcpy(sv + runs[r].q0, o + runs[r].off, (size_t)runs[r].len * sizeof(float));
 			if (m < BLOCK) memset(sv + m, 0, (BLOCK - m) * sizeof(float));
 		}
 		gemm_f32(e->Wt, S, Y, n, BLOCK, n);
-		// The sorted mask partitions each volume into disjoint output intervals.
+		// The sorted mask partitions each volume into disjoint output intervals; zero only the unmasked gaps.
 		const size_t first = at ? (size_t)idx[0] : 0;
 		const size_t end = at + m < e->nm ? (size_t)idx[m] : e->g->nv;
 		for (size_t v = 0; v < n; v++) {
 			float *o = e->out + v * e->g->nv;
-			memset(o + first, 0, (end - first) * sizeof(float));
-			for (size_t q = 0; q < m; q++) o[idx[q]] = Y[v * BLOCK + q];
+			const float *yv = Y + v * BLOCK;
+			size_t pos = first;
+			for (int r = 0; r < nr; r++) {
+				if (runs[r].off > pos) memset(o + pos, 0, (runs[r].off - pos) * sizeof(float));
+				memcpy(o + runs[r].off, yv + runs[r].q0, (size_t)runs[r].len * sizeof(float));
+				pos = runs[r].off + (size_t)runs[r].len;
+			}
+			if (end > pos) memset(o + pos, 0, (end - pos) * sizeof(float));
 		}
 	}
 }
@@ -838,6 +878,40 @@ static void cov_task(size_t i0, size_t i1, void *arg, void *ws) {
 		}
 	}
 }
+#ifdef SC_AVX2
+SC_AVX2_FN static void cov_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const cov_ctx *c = (const cov_ctx *)arg;
+	const size_t n = (size_t)c->n;
+	const __m256d vwant = _mm256_set1_pd(c->want);
+	(void)ws;
+	for (size_t v = i0; v < i1; v++) {
+		double *restrict g = c->G + v * n;
+		for (size_t q = 0; q < c->m; q++) {
+			const double *t = c->T + q * n, tv = t[v];
+			const __m256d vtv = _mm256_set1_pd(tv);
+			size_t w = 0;
+			for (; w + 4 <= v + 1; w += 4)
+				_mm256_storeu_pd(g + w, _mm256_add_pd(_mm256_loadu_pd(g + w),
+				                                      _mm256_div_pd(_mm256_mul_pd(vtv, _mm256_loadu_pd(t + w)), vwant)));
+			for (; w <= v; w++) g[w] += tv * t[w] / c->want;
+		}
+	}
+}
+#endif
+
+typedef struct { const float *out; const int *sel; double *T; size_t nv; int n; } cov_gather_ctx;
+static void cov_gather_task(size_t q0, size_t q1, void *arg, void *ws) {
+	const cov_gather_ctx *c = (const cov_gather_ctx *)arg;
+	const int n = c->n;
+	const size_t nv = c->nv;
+	(void)ws;
+	for (size_t q = q0; q < q1; q++) {
+		const size_t idx = (size_t)c->sel[q];
+		double *t = c->T + q * (size_t)n, mean = 0;
+		for (int v = 0; v < n; v++) { t[v] = (double)c->out[(size_t)v * nv + idx]; mean += t[v] / n; }
+		for (int v = 0; v < n; v++) t[v] -= mean;
+	}
+}
 
 // Covariance of the volumes over an evenly drawn random sample of the masked
 // voxels; each entry sums the samples in the order they were drawn.
@@ -846,6 +920,7 @@ static int sample_covariance(const eddy *e, double *G, sc_pool *pool) {
 	const size_t want = e->nm < SAMPLE ? e->nm : SAMPLE;
 	double *T = SC_NEW(double, want * (size_t)n);
 	if (!T) return 0;
+	int sel[SAMPLE];
 	uint64_t s = 1;
 	size_t left = want, m = 0;
 	memset(G, 0, sizeof(double) * (size_t)n * (size_t)n);
@@ -853,15 +928,49 @@ static int sample_covariance(const eddy *e, double *G, sc_pool *pool) {
 		s = s * 6364136223846793005u + 1442695040888963407u;
 		if ((double)(s >> 11) * 0x1p-53 * (double)(e->nm - i) >= (double)left) continue;
 		left--;
-		double *t = T + m++ * (size_t)n, mean = 0;
-		for (int v = 0; v < n; v++) { t[v] = (double)e->out[(size_t)v * e->g->nv + (size_t)e->where[i]]; mean += t[v] / n; }
-		for (int v = 0; v < n; v++) t[v] -= mean;
+		sel[m++] = e->where[i];
 	}
+	cov_gather_ctx gc = { e->out, sel, T, e->g->nv, n };
+	sc_parallel(pool, m, cov_gather_task, &gc, 0);
 	cov_ctx c = { T, G, n, m, (double)want };
+#ifdef SC_AVX2
+	const int ok = sc_parallel(pool, (size_t)n, sc_avx2() ? cov_task_avx2 : cov_task, &c, 0);
+#else
 	const int ok = sc_parallel(pool, (size_t)n, cov_task, &c, 0);
+#endif
 	free(T);
 	for (int v = 0; v < n; v++) for (int w = 0; w < v; w++) G[w * n + v] = G[v * n + w];
 	return ok;
+}
+
+// The field in float and its slope along PE, a line at a time.
+typedef struct { const double *field; float *fg; size_t nv; int n; const float *out; const double *bvals; double *ref, *top; int nt, all; } prep;
+static void field_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const prep *c = (const prep *)arg;
+	const size_t n = (size_t)c->n;
+	(void)ws;
+	for (size_t i = i0 * n; i < i1 * n; i++) {
+		const size_t k = i % n;
+		const size_t up = k < n - 1, dn = k > 0;
+		c->fg[i] = (float)c->field[i];
+		c->fg[c->nv + i] = (float)((c->field[i + up] - c->field[i - dn]) / (double)(up + dn));
+	}
+}
+// Sum of the b0 volumes (all if none) and its maximum, per block of voxels.
+#define MASK_BLK 16384
+static void ref_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const prep *c = (const prep *)arg;
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t s = b * MASK_BLK, e = s + MASK_BLK < c->nv ? s + MASK_BLK : c->nv;
+		double top = 0;
+		memset(c->ref + s, 0, (e - s) * sizeof(double));
+		for (int v = 0; v < c->nt; v++)
+			if (c->all || c->bvals[v] <= 50)
+				for (size_t i = s; i < e; i++) c->ref[i] += (double)c->out[(size_t)v * c->nv + i];
+		for (size_t i = s; i < e; i++) top = sc_max(top, c->ref[i]);
+		c->top[b] = top;
+	}
 }
 
 sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bvals, double *bvecs, const double *field,
@@ -872,6 +981,10 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	if (n < 2 || rounds < 1 || nv > INT_MAX) return SC_ERR_ARG;
 	if (!gp_size_ok(n) || nv > SIZE_MAX / sizeof(float) / N) return SC_ERR_MEM;
 	eddy e = { .g = g, .in = in, .bvals = bvals, .out = out, .first = 1 };
+	// An integer has magnitude at most 2^64. Skip the scan only when even
+	// that bound after NIfTI scaling fits in a float.
+	e.check_finite = in->datatype == 16 || in->datatype == 64 ||
+	                 !(fabs(in->slope) * 0x1p64 + fabs(in->inter) <= FLT_MAX);
 	memcpy(e.affine, affine, sizeof(e.affine));
 	if (!sc_inv4(affine, e.inverse)) return SC_ERR_ARG;
 	for (int i = 0; i < 16; i++) e.pre[i] = prealign ? prealign[i] : i % 5 == 0;
@@ -889,7 +1002,8 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	const size_t nthr = (size_t)sc_pool_threads(pool);
 	char *ws_vol = (char *)sc_alloc(nthr, ws);
 	float *fg = SC_NEW(float, field ? 2 * nv : 1);
-	double *ref = SC_NEW(double, nv);
+	const size_t nblk = (nv + MASK_BLK - 1) / MASK_BLK;
+	double *ref = SC_NEW(double, nv + nblk);
 	double *small = SC_NEW(double, 2 * N * N + 32 * N), *orig = small ? small + 2 * N * N + 29 * N : NULL;
 	int *where = SC_NEW(int, nv);
 	unsigned char *lines = (unsigned char *)calloc(g->nline, 1);
@@ -906,12 +1020,8 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	e.lines = lines;
 	e.fg = field ? fg : NULL;
 	memcpy(orig, bvecs, 3 * N * sizeof(double));
-	for (size_t i = 0; field && i < nv; i++) {
-		const size_t k = i % (size_t)g->d[2];
-		const size_t up = k < (size_t)g->d[2] - 1, dn = k > 0;
-		fg[i] = (float)field[i];
-		fg[nv + i] = (float)((field[i + up] - field[i - dn]) / (double)(up + dn));
-	}
+	prep pc = { field, fg, nv, g->d[2], out, bvals, ref, ref + nv, n, 0 };
+	if (field) sc_parallel(pool, g->nline, field_task, &pc, 0);
 	sc_parallel_buf(pool, N, volume_task, &e, ws_vol, ws);
 	for (int v = 0; v < n; v++) if (e.fail[v]) { if (e.fail[v] == SC_ERR_DATA) st = SC_ERR_DATA; goto done; }
 
@@ -920,11 +1030,9 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 	double top = 0;
 	for (int v = 0; v < n; v++) nb0 += bvals[v] <= 50;
 	e.lone_b0 = nb0 == 1;
-	memset(ref, 0, nv * sizeof(double));
-	for (int v = 0; v < n; v++)
-		if (!nb0 || bvals[v] <= 50)
-			for (size_t i = 0; i < nv; i++) ref[i] += (double)out[(size_t)v * nv + i];
-	for (size_t i = 0; i < nv; i++) top = sc_max(top, ref[i]);
+	pc.all = !nb0;
+	sc_parallel(pool, nblk, ref_task, &pc, 0);
+	for (size_t b = 0; b < nblk; b++) top = sc_max(top, pc.top[b]);
 	if (!(top > 0)) { st = SC_ERR_DATA; goto done; }
 	for (size_t q = 0; q < nv; q++)
 		if (ref[q] > 0.08 * top) {
@@ -946,7 +1054,7 @@ sc_status sc_eddy_series(const sc_geom *g, const sc_series *in, const double *bv
 		double h[4] = { 0, 0, 0, 0 }, *dirs = e.mean + N; // 3 N
 		for (int v = 0; v < n; v++) for (int a = 0; a < 3; a++) dirs[a * n + v] = bvals[v] <= 50 ? 0 : bvecs[a * n + v];
 		if (!sample_covariance(&e, G, pool)) goto done;
-		if (!sc_gp_weights(G, bvals, dirs, n, h, e.W)) goto done;
+		if (!sc_gp_weights(G, bvals, dirs, n, h, e.W, pool)) goto done;
 		for (int v = 0; v < n; v++) for (int w = 0; w < n; w++) e.Wt[w * n + v] = (float)e.W[v * n + w];
 		if (!sc_parallel(pool, (e.nm + BLOCK - 1) / BLOCK, predict_task, &e, sizeof(float) * 2 * N * BLOCK)) goto done;
 		sc_parallel_buf(pool, N, volume_task, &e, ws_vol, ws);

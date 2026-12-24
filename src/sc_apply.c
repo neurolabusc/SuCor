@@ -24,6 +24,7 @@ SC_AVX2_FN static void load16(const sc_series *s, size_t base, const sc_geom *g,
 	const int nx = g->d[0], nz = g->d[1], ny = g->d[2];
 	const size_t stride = (size_t)nz * (size_t)ny;
 	const int unscaled = s->slope == 1.0 && s->inter == 0.0;
+	const int zero_inter = s->inter == 0.0;
 	const int is_signed = s->datatype == 4;
 	const __m256d m = _mm256_set1_pd(s->slope), b = _mm256_set1_pd(s->inter);
 	for (int z = 0; z < nz; z++) {
@@ -32,21 +33,49 @@ SC_AVX2_FN static void load16(const sc_series *s, size_t base, const sc_geom *g,
 		for (; x + 8 <= nx; x += 8) {
 			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
 			int y = 0;
-			for (; y + 8 <= ny; y += 8) {
-				__m256 row[8];
-				for (int r = 0; r < 8; r++) {
-					const __m128i u = _mm_loadu_si128((const __m128i *)(slice + x + (size_t)(y + r) * (size_t)nx));
-					const __m256i v = is_signed ? _mm256_cvtepi16_epi32(u) : _mm256_cvtepu16_epi32(u);
-					if (unscaled) {
-						row[r] = _mm256_cvtepi32_ps(v);
-					} else {
+			if (unscaled) {
+				if (is_signed) {
+					for (; y + 8 <= ny; y += 8) {
+						__m256 row[8];
+						for (int r = 0; r < 8; r++)
+							row[r] = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(slice + x + (size_t)(y + r) * (size_t)nx))));
+						transpose8x8_ps(row);
+						for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst + (size_t)r * stride + y, row[r]);
+					}
+				} else {
+					for (; y + 8 <= ny; y += 8) {
+						__m256 row[8];
+						for (int r = 0; r < 8; r++)
+							row[r] = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(slice + x + (size_t)(y + r) * (size_t)nx))));
+						transpose8x8_ps(row);
+						for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst + (size_t)r * stride + y, row[r]);
+					}
+				}
+			} else if (zero_inter && !is_signed) {
+				for (; y + 8 <= ny; y += 8) {
+					__m256 row[8];
+					for (int r = 0; r < 8; r++) {
+						const __m256i v = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(slice + x + (size_t)(y + r) * (size_t)nx)));
+						const __m128 lo = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(v)), m));
+						const __m128 hi = _mm256_cvtpd_ps(_mm256_mul_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(v, 1)), m));
+						row[r] = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
+					}
+					transpose8x8_ps(row);
+					for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst + (size_t)r * stride + y, row[r]);
+				}
+			} else {
+				for (; y + 8 <= ny; y += 8) {
+					__m256 row[8];
+					for (int r = 0; r < 8; r++) {
+						const __m128i u = _mm_loadu_si128((const __m128i *)(slice + x + (size_t)(y + r) * (size_t)nx));
+						const __m256i v = is_signed ? _mm256_cvtepi16_epi32(u) : _mm256_cvtepu16_epi32(u);
 						const __m128 lo = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_mul_pd(_mm256_cvtepi32_pd(_mm256_castsi256_si128(v)), m), b));
 						const __m128 hi = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_mul_pd(_mm256_cvtepi32_pd(_mm256_extracti128_si256(v, 1)), m), b));
 						row[r] = _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1);
 					}
+					transpose8x8_ps(row);
+					for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst + (size_t)r * stride + y, row[r]);
 				}
-				transpose8x8_ps(row);
-				for (int r = 0; r < 8; r++) _mm256_storeu_ps(dst + (size_t)r * stride + y, row[r]);
 			}
 			for (; y < ny; y++) {
 				for (int r = 0; r < 8; r++) {
@@ -238,6 +267,76 @@ static size_t line_start(const sc_geom *g, size_t line) {
 #include "sc_apply.inc"
 #undef REAL
 #undef NAME
+
+typedef struct { const sc_series *s; const sc_geom *g; const int *vols; int nvols, f32; double *out; } mean_b0_ctx;
+
+static void mean_b0_slice_task(size_t j0, size_t j1, void *arg, void *ws) {
+	const mean_b0_ctx *c = (const mean_b0_ctx *)arg;
+	const sc_series *s = c->s;
+	const sc_geom *g = c->g;
+	const int d0 = g->d[0], d1 = g->d[1], d2 = g->d[2], nvols = c->nvols, f32 = c->f32;
+	const size_t s1 = g->fs[1], s2 = g->fs[2];
+	const double m = s->slope, b = s->inter;
+	(void)ws;
+	for (size_t j = j0; j < j1; j++) {
+		for (int i = 0; i < d0; i++) memset(c->out + ((size_t)i * (size_t)d1 + j) * (size_t)d2, 0, (size_t)d2 * sizeof(double));
+		for (int t = 0; t < nvols; t++) {
+			const int div = t == nvols - 1 && nvols > 1;
+			const size_t base = (size_t)c->vols[t] * g->nv + j * s1;
+#define MTILE(code, T) case code: { \
+			const T *slice = (const T *)s->data + base; \
+			for (int i0 = 0; i0 < d0; i0 += 8) { \
+				const int ie = i0 + 8 < d0 ? i0 + 8 : d0; \
+				for (int k0 = 0; k0 < d2; k0 += 8) { \
+					const int ke = k0 + 8 < d2 ? k0 + 8 : d2; \
+					for (int k = k0; k < ke; k++) { \
+						const T *src = slice + (size_t)k * s2; \
+						for (int i = i0; i < ie; i++) { \
+							double *dst = c->out + ((size_t)i * (size_t)d1 + j) * (size_t)d2 + (size_t)k; \
+							const double val = (double)src[i] * m + b; \
+							if (f32) *dst = div ? ((float)*dst + (float)val) / nvols : (float)*dst + (float)val; \
+							else *dst = div ? (*dst + val) / nvols : *dst + val; \
+						} \
+					} \
+				} \
+			} break; }
+			switch (s->datatype) {
+				MTILE(2, uint8_t) MTILE(256, int8_t) MTILE(4, int16_t) MTILE(512, uint16_t) MTILE(8, int32_t) MTILE(768, uint32_t)
+				MTILE(16, float) MTILE(64, double) MTILE(1024, int64_t) MTILE(1280, uint64_t)
+				default: break;
+			}
+#undef MTILE
+		}
+	}
+}
+
+static void mean_b0_line_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const mean_b0_ctx *c = (const mean_b0_ctx *)arg;
+	const sc_series *s = c->s;
+	const sc_geom *g = c->g;
+	const int d2 = g->d[2], nvols = c->nvols;
+	double *line = (double *)ws;
+	for (size_t i = i0; i < i1; i++) {
+		double *dst = c->out + i * (size_t)d2;
+		const size_t ls = line_start(g, i);
+		memset(dst, 0, (size_t)d2 * sizeof(double));
+		for (int t = 0; t < nvols; t++) {
+			const int div = t == nvols - 1 && nvols > 1;
+			load_run(s, (size_t)c->vols[t] * g->nv + ls, g->fs[2], d2, line);
+			sc_add_b0(s, (size_t)d2, line, dst, div ? nvols : 0);
+		}
+	}
+}
+
+sc_status sc_mean_b0(const sc_series *s, const sc_geom *g, const int *vols, int nvols, sc_pool *pool, double *out) {
+	if (nvols <= 0) return SC_ERR_ARG;
+	const int f32 = s->datatype == 16 && s->slope == 1 && s->inter == 0;
+	mean_b0_ctx c = { s, g, vols, nvols, f32, out };
+	const int tiled = g->fs[0] == 1 && g->fs[2] > 1;
+	const int ok = tiled ? sc_parallel(pool, (size_t)g->d[1], mean_b0_slice_task, &c, 0)
+	                     : sc_parallel(pool, g->nline, mean_b0_line_task, &c, (size_t)g->d[2] * sizeof(double));
+	return ok ? SC_OK : SC_ERR_MEM;
+}
 
 // ---------------------------------------------------------------- pullback
 

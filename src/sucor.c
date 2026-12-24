@@ -94,6 +94,14 @@ static void *read_worker(void *p) {
 	return NULL;
 }
 
+// Returning a large block to the system takes tens of ms with many threads: overlap it with writing.
+static void *free_worker(void *p) { free(p); return NULL; }
+static void free_later(void *p, pthread_t *t, int *busy) {
+	if (*busy) pthread_join(*t, NULL);
+	*busy = pthread_create(t, NULL, free_worker, p) == 0;
+	if (!*busy) free(p);
+}
+
 static void read_image(const char *path, sc_image *img) {
 	if (!strcmp(path, "-") || !sc_image_read(path, img)) die("cannot read %s as a real-valued 3-D or 4-D NIfTI image", path);
 	if (img->nim->xyz_units != NIFTI_UNITS_MM && img->nim->xyz_units != NIFTI_UNITS_UNKNOWN) die("%s is not in mm", path);
@@ -227,19 +235,15 @@ static int pick_b0(int ref, const char *bvals, int nt) {
 	return ref;
 }
 
-static void mean_below(const sc_image *img, const sc_geom *g, const double *bvals, double thr, double *out) {
-	double *v = NEED(double, g->nv);
-	int n = 0, last = -1;
+static void mean_below(const sc_image *img, const sc_geom *g, const double *bvals, double thr, sc_pool *pool, double *out) {
+	int *vols = NEED(int, img->s.nt);
+	int n = 0;
 	for (int t = 0; t < img->s.nt; t++)
-		if (bvals[t] < thr) { last = t; n++; }
+		if (bvals[t] < thr) vols[n++] = t;
 	if (!n) die("%s has no b0", img->path);
-	memset(out, 0, g->nv * sizeof(double));
-	for (int t = 0; t <= last; t++) {
-		if (!(bvals[t] < thr)) continue;
-		sc_load(&img->s, t, g, v);
-		sc_add_b0(&img->s, g->nv, v, out, t == last ? n : 0);
-	}
-	free(v);
+	const sc_status st = sc_mean_b0(&img->s, g, vols, n, pool, out);
+	free(vols);
+	check(st);
 }
 
 // ---------------------------------------------------------------- outputs
@@ -553,7 +557,7 @@ static int main_sucor(int argc, char **argv) {
 			bd[i] = read_bvecs(bvec[i] = gradient_file(bvec[i], pos[i], ".bvec"), im[i].s.nt);
 			for (int v = 0; v < im[i].s.nt; v++) thr = sc_min(thr, bv[i][v] + 100);
 		}
-		for (int i = 0; i < 2; i++) mean_below(&im[i], &g, bv[i], thr, i ? b : a);
+		for (int i = 0; i < 2; i++) mean_below(&im[i], &g, bv[i], thr, pool, i ? b : a);
 	} else {
 		for (int i = 0; i < 2; i++) sc_load(&im[i].s, pick_b0(b0_ref, bval[i], im[i].s.nt), &g, i ? b : a);
 	}
@@ -616,6 +620,8 @@ static int main_sucor(int argc, char **argv) {
 	} else {
 		const size_t max_nt = (size_t)(im[0].s.nt > im[1].s.nt ? im[0].s.nt : im[1].s.nt);
 		float *out = NEED(float, g.nv * max_nt); // reused across both arms to avoid a second 600 MB page-fault sweep
+		pthread_t freeing;
+		int busy = 0;
 		for (int i = 0; i < 2; i++) { // one series at a time, to hold one result
 			const int nt = im[i].s.nt;
 			note(i ? "correcting the PE- series" : "correcting the PE+ series");
@@ -629,12 +635,13 @@ static int main_sucor(int argc, char **argv) {
 			} else {
 				check(sc_apply(&g, i && r.moved ? r.field_minus : r.field, i ? -1 : 1, cubic, 1, &im[i].s, pool, out));
 			}
-			free(im[i].nim->data); // input voxels are done; free before write buffers allocate
+			free_later(im[i].nim->data, &freeing, &busy); // writing uses the header only
 			im[i].nim->data = NULL;
 			note("writing");
 			write_series(&im[i], &im[eddy ? 0 : i], o_ser[i], nt, out, pool);
 		}
 		free(out);
+		if (busy) pthread_join(freeing, NULL);
 	}
 	sc_result_free(&r);
 	for (int i = 0; i < 2; i++) sc_image_free(&im[i]);

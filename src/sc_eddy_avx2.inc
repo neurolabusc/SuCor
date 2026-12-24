@@ -11,47 +11,63 @@ SC_AVX2_FN static inline double hsum256_ps_to_f64(__m256 v) {
 	return tmp[0] + tmp[1];
 }
 
-// 4 x 16 AVX2+FMA microkernel (N is BLOCK = 256, a multiple of 16).
+// 6 x 16 AVX2+FMA microkernel (12 YMM accumulators, 50% fewer S reloads than 4x16; N = BLOCK is a multiple of 16).
 SC_AVX2_FN static void gemm_avx2(const float *restrict Wt, const float *restrict S, float *restrict Y, size_t M, size_t N, size_t Kdim) {
-	for (size_t i = 0; i < M; i += 4) {
+	size_t i = 0;
+	for (; i + 6 <= M; i += 6) {
+		for (size_t j = 0; j < N; j += 16) {
+			__m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+			__m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+			__m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+			__m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+			__m256 c40 = _mm256_setzero_ps(), c41 = _mm256_setzero_ps();
+			__m256 c50 = _mm256_setzero_ps(), c51 = _mm256_setzero_ps();
+			for (size_t k = 0; k < Kdim; k++) {
+				const float *wk = Wt + k * M + i;
+				const __m256 s0 = _mm256_loadu_ps(S + k * N + j);
+				const __m256 s1 = _mm256_loadu_ps(S + k * N + j + 8);
+				__m256 w = _mm256_broadcast_ss(wk);
+				c00 = _mm256_fmadd_ps(s0, w, c00); c01 = _mm256_fmadd_ps(s1, w, c01);
+				w = _mm256_broadcast_ss(wk + 1);
+				c10 = _mm256_fmadd_ps(s0, w, c10); c11 = _mm256_fmadd_ps(s1, w, c11);
+				w = _mm256_broadcast_ss(wk + 2);
+				c20 = _mm256_fmadd_ps(s0, w, c20); c21 = _mm256_fmadd_ps(s1, w, c21);
+				w = _mm256_broadcast_ss(wk + 3);
+				c30 = _mm256_fmadd_ps(s0, w, c30); c31 = _mm256_fmadd_ps(s1, w, c31);
+				w = _mm256_broadcast_ss(wk + 4);
+				c40 = _mm256_fmadd_ps(s0, w, c40); c41 = _mm256_fmadd_ps(s1, w, c41);
+				w = _mm256_broadcast_ss(wk + 5);
+				c50 = _mm256_fmadd_ps(s0, w, c50); c51 = _mm256_fmadd_ps(s1, w, c51);
+			}
+			_mm256_storeu_ps(Y + (i + 0) * N + j, c00); _mm256_storeu_ps(Y + (i + 0) * N + j + 8, c01);
+			_mm256_storeu_ps(Y + (i + 1) * N + j, c10); _mm256_storeu_ps(Y + (i + 1) * N + j + 8, c11);
+			_mm256_storeu_ps(Y + (i + 2) * N + j, c20); _mm256_storeu_ps(Y + (i + 2) * N + j + 8, c21);
+			_mm256_storeu_ps(Y + (i + 3) * N + j, c30); _mm256_storeu_ps(Y + (i + 3) * N + j + 8, c31);
+			_mm256_storeu_ps(Y + (i + 4) * N + j, c40); _mm256_storeu_ps(Y + (i + 4) * N + j + 8, c41);
+			_mm256_storeu_ps(Y + (i + 5) * N + j, c50); _mm256_storeu_ps(Y + (i + 5) * N + j + 8, c51);
+		}
+	}
+	for (; i < M; i += 4) {
 		const size_t im = M - i < 4 ? M - i : 4;
 		for (size_t j = 0; j < N; j += 16) {
 			__m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
 			__m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
 			__m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
 			__m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
-			if (im == 4) {
-				for (size_t k = 0; k < Kdim; k++) {
-					const float *wk = Wt + k * M + i;
-					const __m256 s0 = _mm256_loadu_ps(S + k * N + j);
-					const __m256 s1 = _mm256_loadu_ps(S + k * N + j + 8);
-					const __m256 w0 = _mm256_broadcast_ss(wk);
-					const __m256 w1 = _mm256_broadcast_ss(wk + 1);
-					const __m256 w2 = _mm256_broadcast_ss(wk + 2);
-					const __m256 w3 = _mm256_broadcast_ss(wk + 3);
-					c00 = _mm256_fmadd_ps(s0, w0, c00); c01 = _mm256_fmadd_ps(s1, w0, c01);
-					c10 = _mm256_fmadd_ps(s0, w1, c10); c11 = _mm256_fmadd_ps(s1, w1, c11);
-					c20 = _mm256_fmadd_ps(s0, w2, c20); c21 = _mm256_fmadd_ps(s1, w2, c21);
-					c30 = _mm256_fmadd_ps(s0, w3, c30); c31 = _mm256_fmadd_ps(s1, w3, c31);
-				}
-				_mm256_storeu_ps(Y + (i + 0) * N + j, c00); _mm256_storeu_ps(Y + (i + 0) * N + j + 8, c01);
-				_mm256_storeu_ps(Y + (i + 1) * N + j, c10); _mm256_storeu_ps(Y + (i + 1) * N + j + 8, c11);
-				_mm256_storeu_ps(Y + (i + 2) * N + j, c20); _mm256_storeu_ps(Y + (i + 2) * N + j + 8, c21);
-				_mm256_storeu_ps(Y + (i + 3) * N + j, c30); _mm256_storeu_ps(Y + (i + 3) * N + j + 8, c31);
-			} else {
-				for (size_t k = 0; k < Kdim; k++) {
-					const float *wk = Wt + k * M + i;
-					const __m256 s0 = _mm256_loadu_ps(S + k * N + j);
-					const __m256 s1 = _mm256_loadu_ps(S + k * N + j + 8);
-					const __m256 w0 = _mm256_broadcast_ss(wk);
-					c00 = _mm256_fmadd_ps(s0, w0, c00); c01 = _mm256_fmadd_ps(s1, w0, c01);
-					if (im > 1) { const __m256 w1 = _mm256_broadcast_ss(wk + 1); c10 = _mm256_fmadd_ps(s0, w1, c10); c11 = _mm256_fmadd_ps(s1, w1, c11); }
-					if (im > 2) { const __m256 w2 = _mm256_broadcast_ss(wk + 2); c20 = _mm256_fmadd_ps(s0, w2, c20); c21 = _mm256_fmadd_ps(s1, w2, c21); }
-				}
-				_mm256_storeu_ps(Y + (i + 0) * N + j, c00); _mm256_storeu_ps(Y + (i + 0) * N + j + 8, c01);
-				if (im > 1) { _mm256_storeu_ps(Y + (i + 1) * N + j, c10); _mm256_storeu_ps(Y + (i + 1) * N + j + 8, c11); }
-				if (im > 2) { _mm256_storeu_ps(Y + (i + 2) * N + j, c20); _mm256_storeu_ps(Y + (i + 2) * N + j + 8, c21); }
+			for (size_t k = 0; k < Kdim; k++) {
+				const float *wk = Wt + k * M + i;
+				const __m256 s0 = _mm256_loadu_ps(S + k * N + j);
+				const __m256 s1 = _mm256_loadu_ps(S + k * N + j + 8);
+				const __m256 w0 = _mm256_broadcast_ss(wk);
+				c00 = _mm256_fmadd_ps(s0, w0, c00); c01 = _mm256_fmadd_ps(s1, w0, c01);
+				if (im > 1) { const __m256 w1 = _mm256_broadcast_ss(wk + 1); c10 = _mm256_fmadd_ps(s0, w1, c10); c11 = _mm256_fmadd_ps(s1, w1, c11); }
+				if (im > 2) { const __m256 w2 = _mm256_broadcast_ss(wk + 2); c20 = _mm256_fmadd_ps(s0, w2, c20); c21 = _mm256_fmadd_ps(s1, w2, c21); }
+				if (im > 3) { const __m256 w3 = _mm256_broadcast_ss(wk + 3); c30 = _mm256_fmadd_ps(s0, w3, c30); c31 = _mm256_fmadd_ps(s1, w3, c31); }
 			}
+			_mm256_storeu_ps(Y + (i + 0) * N + j, c00); _mm256_storeu_ps(Y + (i + 0) * N + j + 8, c01);
+			if (im > 1) { _mm256_storeu_ps(Y + (i + 1) * N + j, c10); _mm256_storeu_ps(Y + (i + 1) * N + j + 8, c11); }
+			if (im > 2) { _mm256_storeu_ps(Y + (i + 2) * N + j, c20); _mm256_storeu_ps(Y + (i + 2) * N + j + 8, c21); }
+			if (im > 3) { _mm256_storeu_ps(Y + (i + 3) * N + j, c30); _mm256_storeu_ps(Y + (i + 3) * N + j + 8, c31); }
 		}
 	}
 }
@@ -103,9 +119,18 @@ SC_AVX2_FN static inline void load_pairs8(const float *v, const int32_t idx[8], 
 }
 
 // Add horizontal double sums of 4 __m256 vectors into s[0..3].
+// hsum256_ps_to_f64 of four vectors at once: the same additions in the same order.
+SC_AVX2_FN static inline __m256d hsum4_256_avx2(const __m256 x[4]) {
+	__m256d a[4];
+	for (int h = 0; h < 4; h++) a[h] = _mm256_add_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(x[h])), _mm256_cvtps_pd(_mm256_extractf128_ps(x[h], 1)));
+	const __m256d u01 = _mm256_add_pd(_mm256_permute2f128_pd(a[0], a[1], 0x20), _mm256_permute2f128_pd(a[0], a[1], 0x31));
+	const __m256d u23 = _mm256_add_pd(_mm256_permute2f128_pd(a[2], a[3], 0x20), _mm256_permute2f128_pd(a[2], a[3], 0x31));
+	return _mm256_permute4x64_pd(_mm256_hadd_pd(u01, u23), 0xD8);
+}
+
 SC_AVX2_FN static inline void sum4_256_avx2(const __m256 x[4], double *s) {
 	// Widen before any horizontal addition, including across the two halves.
-	for (int h = 0; h < 4; h++) s[h] += hsum256_ps_to_f64(x[h]);
+	_mm256_storeu_pd(s, _mm256_add_pd(_mm256_loadu_pd(s), hsum4_256_avx2(x)));
 }
 
 SC_AVX2_FN static inline __m128 track4_clamped_avx2(const track *t, __m128 q, __m128i *c) {
@@ -134,7 +159,7 @@ SC_AVX2_FN static void rigid_equations_avx2(const float *mov, const float *fix, 
 	const size_t s1 = (size_t)d[2], s0 = (size_t)d[1] * s1;
 	const size_t up0 = d[0] > 1 ? 4 * s0 : 0, up1 = d[1] > 1 ? 4 * s1 : 0, up2 = d[2] > 1 ? 4 : 0;
 	const __m128i n0_4 = _mm_set1_epi32((int)s0), n1_4 = _mm_set1_epi32(d[2]);
-	const __m128 one4 = _mm_set1_ps(1.0f), vjac = _mm_set1_ps(jac), zero4 = _mm_setzero_ps();
+	const __m128 one4 = _mm_set1_ps(1.0f), zero4 = _mm_setzero_ps();
 	float Re[3], W[9];
 	double S[NJ + 1][NJ + 1] = { { 0 } };
 	for (int a = 0; a < 3; a++) {
@@ -161,6 +186,92 @@ SC_AVX2_FN static void rigid_equations_avx2(const float *mov, const float *fix, 
 		(float)drp_k[0], (float)drp_k[1], (float)drp_k[2]
 	};
 
+	// Batch J across lines (up to 256+80=336 voxels, 14.8 KiB L1-resident) to amortize Pass 3 horizontal reductions ~6x.
+	enum { RUN_RIGID = 80, J_BATCH = 256, J_CAP = J_BATCH + RUN_RIGID + 8 };
+	float J[NJ][J_CAP];
+	int jn = 0;
+	const __m256 vjac8 = _mm256_set1_ps(jac);
+	const __m256 vW0 = _mm256_broadcast_ss(W),     vW1 = _mm256_broadcast_ss(W + 1), vW2 = _mm256_broadcast_ss(W + 2);
+	const __m256 vW3 = _mm256_broadcast_ss(W + 3), vW4 = _mm256_broadcast_ss(W + 4), vW5 = _mm256_broadcast_ss(W + 5);
+	const __m256 vW6 = _mm256_broadcast_ss(W + 6), vW7 = _mm256_broadcast_ss(W + 7), vW8 = _mm256_broadcast_ss(W + 8);
+	const __m256 vRe0 = _mm256_broadcast_ss(Re), vRe1 = _mm256_broadcast_ss(Re + 1), vRe2 = _mm256_broadcast_ss(Re + 2);
+	const __m256 vef0 = _mm256_broadcast_ss(ef), vef1 = _mm256_broadcast_ss(ef + 1), vef2 = _mm256_broadcast_ss(ef + 2);
+	const __m256 z8 = _mm256_setzero_ps();
+
+#define FLUSH_GRAM() do { \
+		const int _m8 = (jn + 7) & ~7; \
+		for (int _r = 0; _r < NJ; _r++) for (int _k = jn; _k < _m8; _k++) J[_r][_k] = 0.0f; \
+		/* 3x4 upper-triangle AVX2+FMA Gram matrix (7 passes, no J[11]). */ \
+		for (int _b = 0; _b < 8; _b += 4) { \
+			__m256 p0[4] = { z8, z8, z8, z8 }, p1[4] = { z8, z8, z8, z8 }, p2[4] = { z8, z8, z8, z8 }; \
+			for (int _n = 0; _n < _m8; _n += 8) { \
+				const __m256 y0 = _mm256_loadu_ps(&J[0][_n]), y1 = _mm256_loadu_ps(&J[1][_n]), y2 = _mm256_loadu_ps(&J[2][_n]); \
+				for (int _h = 0; _h < 4; _h++) { \
+					const __m256 z = _mm256_loadu_ps(&J[_b + _h][_n]); \
+					p0[_h] = _mm256_fmadd_ps(y0, z, p0[_h]); \
+					p1[_h] = _mm256_fmadd_ps(y1, z, p1[_h]); \
+					p2[_h] = _mm256_fmadd_ps(y2, z, p2[_h]); \
+				} \
+			} \
+			sum4_256_avx2(p0, &S[0][_b]); sum4_256_avx2(p1, &S[1][_b]); sum4_256_avx2(p2, &S[2][_b]); \
+		} \
+		{ \
+			__m256 p0[4] = { z8, z8, z8, z8 }, p1[4] = { z8, z8, z8, z8 }, p2[4] = { z8, z8, z8, z8 }; \
+			for (int _n = 0; _n < _m8; _n += 8) { \
+				const __m256 y0 = _mm256_loadu_ps(&J[0][_n]), y1 = _mm256_loadu_ps(&J[1][_n]), y2 = _mm256_loadu_ps(&J[2][_n]); \
+				for (int _h = 0; _h < 3; _h++) { \
+					const __m256 z = _mm256_loadu_ps(&J[8 + _h][_n]); \
+					p0[_h] = _mm256_fmadd_ps(y0, z, p0[_h]); \
+					p1[_h] = _mm256_fmadd_ps(y1, z, p1[_h]); \
+					p2[_h] = _mm256_fmadd_ps(y2, z, p2[_h]); \
+				} \
+			} \
+			sum4_256_avx2(p0, &S[0][8]); sum4_256_avx2(p1, &S[1][8]); sum4_256_avx2(p2, &S[2][8]); \
+		} \
+		for (int _b = 3; _b <= 7; _b += 4) { \
+			__m256 p0[4] = { z8, z8, z8, z8 }, p1[4] = { z8, z8, z8, z8 }, p2[4] = { z8, z8, z8, z8 }; \
+			for (int _n = 0; _n < _m8; _n += 8) { \
+				const __m256 y0 = _mm256_loadu_ps(&J[3][_n]), y1 = _mm256_loadu_ps(&J[4][_n]), y2 = _mm256_loadu_ps(&J[5][_n]); \
+				for (int _h = 0; _h < 4; _h++) { \
+					const __m256 z = _mm256_loadu_ps(&J[_b + _h][_n]); \
+					p0[_h] = _mm256_fmadd_ps(y0, z, p0[_h]); \
+					p1[_h] = _mm256_fmadd_ps(y1, z, p1[_h]); \
+					p2[_h] = _mm256_fmadd_ps(y2, z, p2[_h]); \
+				} \
+			} \
+			sum4_256_avx2(p0, &S[3][_b]); sum4_256_avx2(p1, &S[4][_b]); sum4_256_avx2(p2, &S[5][_b]); \
+		} \
+		{ \
+			__m256 p0[4] = { z8, z8, z8, z8 }, p1[4] = { z8, z8, z8, z8 }, p2[4] = { z8, z8, z8, z8 }; \
+			for (int _n = 0; _n < _m8; _n += 8) { \
+				const __m256 y0 = _mm256_loadu_ps(&J[6][_n]), y1 = _mm256_loadu_ps(&J[7][_n]), y2 = _mm256_loadu_ps(&J[8][_n]); \
+				for (int _h = 0; _h < 4; _h++) { \
+					const __m256 z = _mm256_loadu_ps(&J[6 + _h][_n]); \
+					p0[_h] = _mm256_fmadd_ps(y0, z, p0[_h]); \
+					p1[_h] = _mm256_fmadd_ps(y1, z, p1[_h]); \
+					p2[_h] = _mm256_fmadd_ps(y2, z, p2[_h]); \
+				} \
+			} \
+			sum4_256_avx2(p0, &S[6][6]); sum4_256_avx2(p1, &S[7][6]); sum4_256_avx2(p2, &S[8][6]); \
+		} \
+		{ \
+			__m256 qt4[4] = { z8, z8, z8, z8 }, q99 = z8; \
+			for (int _n = 0; _n < _m8; _n += 8) { \
+				const __m256 z10 = _mm256_loadu_ps(&J[10][_n]), y9 = _mm256_loadu_ps(&J[9][_n]); \
+				qt4[0] = _mm256_fmadd_ps(_mm256_loadu_ps(&J[6][_n]), z10, qt4[0]); \
+				qt4[1] = _mm256_fmadd_ps(_mm256_loadu_ps(&J[7][_n]), z10, qt4[1]); \
+				qt4[2] = _mm256_fmadd_ps(_mm256_loadu_ps(&J[8][_n]), z10, qt4[2]); \
+				qt4[3] = _mm256_fmadd_ps(y9, z10, qt4[3]); \
+				q99 = _mm256_fmadd_ps(y9, y9, q99); \
+			} \
+			double qt[4]; \
+			_mm256_storeu_pd(qt, hsum4_256_avx2(qt4)); \
+			S[6][10] += qt[0]; S[7][10] += qt[1]; S[8][10] += qt[2]; S[9][10] += qt[3]; \
+			S[9][9] += hsum256_ps_to_f64(q99); \
+		} \
+		jn = 0; \
+	} while (0)
+
 	for (int l = 0; l < nlines; active += lines[l++].n) {
 		const int i = lines[l].i, j = lines[l].j;
 		const float *row = fix + ((size_t)i * (size_t)d[1] + (size_t)j) * s1;
@@ -184,34 +295,43 @@ SC_AVX2_FN static void rigid_equations_avx2(const float *mov, const float *fix, 
 		}
 		track at_x[3];
 		for (int a = 0; a < 3; a++) at_x[a] = track_start(v[a], dv_k[a], d[2], d[a], a == 2);
+		const int all_inside = at_x[0].inside & at_x[1].inside & at_x[2].inside;
 		const float *corner = mov + 4 * ((size_t)at_x[0].base * s0 + (size_t)at_x[1].base * s1 + (size_t)at_x[2].base);
 		const float *near[4] = { corner, corner + up1, corner + up0, corner + up0 + up1 };
 
-		for (int from = 0; from < lines[l].n; from += RUN) {
-			float at[RUN], M[RUN][4], J[NJ + 1][RUN];
+		for (int from = 0; from < lines[l].n; from += RUN_RIGID) {
+			float at[RUN_RIGID], M[RUN_RIGID][4];
 			int m = 0;
-			for (int n = from; n < lines[l].n && n < from + RUN; n++) {
+			for (int n = from; n < lines[l].n && n < from + RUN_RIGID; n++) {
 				const int k = (int)active[n];
 				if (k < k0 || k > k1) {
 					double r[3], x[3];
 					rigid_at(map, i, j, k, r, r, x);
 					if (x[0] < 0 || x[0] > d[0] - 1 || x[1] < 0 || x[1] > d[1] - 1 || x[2] < 0 || x[2] > d[2] - 1) continue;
 				}
-				J[10][m] = row[k];
+				J[10][jn + m] = row[k];
 				at[m++] = (float)k;
 			}
 			if (!m) continue;
-			const int voxels = m;
 			const int m4 = (m + 3) & ~3, m8 = (m + 7) & ~7;
-			for (int n = m; n < m4; n++) at[n] = at[m - 1];
-			for (int n = m; n < m8; n++) J[10][n] = 0;
-			// Pass 1: trilinear gather of 4-channel AoS mov; when up2 == 4, (f, f+4) is one 32-byte load.
+			for (int n = m; n < m8; n++) at[n] = at[m - 1];
+			// Pass 1: trilinear gather of 4-channel AoS mov; register-extracted indices & split FMA chains.
+			const __m128 tx0 = (__m128)at_x[0].x, tdx0 = (__m128)at_x[0].dx;
+			const __m128 tx1 = (__m128)at_x[1].x, tdx1 = (__m128)at_x[1].dx;
+			const __m128 tx2 = (__m128)at_x[2].x, tdx2 = (__m128)at_x[2].dx;
 			for (int n = 0; n < m4; n += 4) {
 				const __m128 run = _mm_loadu_ps(at + n);
 				__m128i c0, c1, c2;
-				const __m128 wx = track4_cells_avx2(&at_x[0], run, &c0);
-				const __m128 wy = track4_cells_avx2(&at_x[1], run, &c1);
-				const __m128 wz = track4_cells_avx2(&at_x[2], run, &c2);
+				__m128 wx, wy, wz;
+				if (all_inside) {
+					const __m128 x0 = _mm_fmadd_ps(tdx0, run, tx0), f0 = _mm_floor_ps(x0); c0 = _mm_cvttps_epi32(f0); wx = _mm_sub_ps(x0, f0);
+					const __m128 x1 = _mm_fmadd_ps(tdx1, run, tx1), f1 = _mm_floor_ps(x1); c1 = _mm_cvttps_epi32(f1); wy = _mm_sub_ps(x1, f1);
+					const __m128 x2 = _mm_fmadd_ps(tdx2, run, tx2), f2 = _mm_floor_ps(x2); c2 = _mm_cvttps_epi32(f2); wz = _mm_sub_ps(x2, f2);
+				} else {
+					wx = track4_cells_avx2(&at_x[0], run, &c0);
+					wy = track4_cells_avx2(&at_x[1], run, &c1);
+					wz = track4_cells_avx2(&at_x[2], run, &c2);
+				}
 				const __m128 xy = _mm_mul_ps(wx, wy);
 				const __m128 w[4] = {
 					_mm_add_ps(_mm_sub_ps(_mm_sub_ps(one4, wx), wy), xy),
@@ -231,15 +351,12 @@ SC_AVX2_FN static void rigid_equations_avx2(const float *mov, const float *fix, 
 				if (up2 == 4) {
 					for (int h = 0; h < 4; h++) {
 						const ptrdiff_t off = 4 * (ptrdiff_t)idx[h];
-						const __m128 lv = lvec[h], hv = hvec[h];
-						__m256 acc = _mm256_mul_ps(_mm256_loadu_ps(near[0] + off),
-						                           _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_permute_ps(lv, 0x00)), _mm_permute_ps(hv, 0x00), 1));
-						acc = _mm256_fmadd_ps(_mm256_loadu_ps(near[1] + off),
-						                      _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_permute_ps(lv, 0x55)), _mm_permute_ps(hv, 0x55), 1), acc);
-						acc = _mm256_fmadd_ps(_mm256_loadu_ps(near[2] + off),
-						                      _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_permute_ps(lv, 0xAA)), _mm_permute_ps(hv, 0xAA), 1), acc);
-						acc = _mm256_fmadd_ps(_mm256_loadu_ps(near[3] + off),
-						                      _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_permute_ps(lv, 0xFF)), _mm_permute_ps(hv, 0xFF), 1), acc);
+						const __m256 lh = _mm256_insertf128_ps(_mm256_castps128_ps256(lvec[h]), hvec[h], 1);
+						__m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(near[0] + off), _mm256_permute_ps(lh, 0x00));
+						__m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(near[2] + off), _mm256_permute_ps(lh, 0xAA));
+						a0 = _mm256_fmadd_ps(_mm256_loadu_ps(near[1] + off), _mm256_permute_ps(lh, 0x55), a0);
+						a1 = _mm256_fmadd_ps(_mm256_loadu_ps(near[3] + off), _mm256_permute_ps(lh, 0xFF), a1);
+						const __m256 acc = _mm256_add_ps(a0, a1);
 						_mm_storeu_ps(M[n + h], _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1)));
 					}
 				} else {
@@ -255,63 +372,47 @@ SC_AVX2_FN static void rigid_equations_avx2(const float *mov, const float *fix, 
 					}
 				}
 			}
-			if (voxels < m4) {
-				const int pad = m4 - voxels;
-				_mm_storeu_ps(M[m4 - 1], zero4);
-				if (pad >= 2) _mm_storeu_ps(M[m4 - 2], zero4);
-				if (pad >= 3) _mm_storeu_ps(M[m4 - 3], zero4);
+			for (int n = m; n < m8; n++) _mm_storeu_ps(M[n], zero4);
+			// Pass 2: 8-wide AVX2+FMA Jacobian written directly into batched J[0..9][jn + n].
+			const __m256 vp0 = _mm256_broadcast_ss(p),     vp1 = _mm256_broadcast_ss(p + 1),  vp2 = _mm256_broadcast_ss(p + 2);
+			const __m256 vp3 = _mm256_broadcast_ss(p + 3), vp4 = _mm256_broadcast_ss(p + 4),  vp5 = _mm256_broadcast_ss(p + 5);
+			const __m256 vp6 = _mm256_broadcast_ss(p + 6), vp7 = _mm256_broadcast_ss(p + 7),  vp8 = _mm256_broadcast_ss(p + 8);
+			const __m256 vp9 = _mm256_broadcast_ss(p + 9), vp10 = _mm256_broadcast_ss(p + 10), vp11 = _mm256_broadcast_ss(p + 11);
+			for (int n = 0; n < m8; n += 8) {
+				__m128 u0 = _mm_loadu_ps(M[n]),     g00 = _mm_loadu_ps(M[n + 1]), g10 = _mm_loadu_ps(M[n + 2]), g20 = _mm_loadu_ps(M[n + 3]);
+				__m128 u1 = _mm_loadu_ps(M[n + 4]), g01 = _mm_loadu_ps(M[n + 5]), g11 = _mm_loadu_ps(M[n + 6]), g21 = _mm_loadu_ps(M[n + 7]);
+				_MM_TRANSPOSE4_PS(u0, g00, g10, g20);
+				_MM_TRANSPOSE4_PS(u1, g01, g11, g21);
+				const __m256 u  = _mm256_insertf128_ps(_mm256_castps128_ps256(u0),  u1,  1);
+				const __m256 g0 = _mm256_insertf128_ps(_mm256_castps128_ps256(g00), g01, 1);
+				const __m256 g1 = _mm256_insertf128_ps(_mm256_castps128_ps256(g10), g11, 1);
+				const __m256 g2 = _mm256_insertf128_ps(_mm256_castps128_ps256(g20), g21, 1);
+				const __m256 run = _mm256_loadu_ps(at + n);
+				const __m256 x = _mm256_mul_ps(vjac8, _mm256_fmadd_ps(g2, vW6, _mm256_fmadd_ps(g1, vW3, _mm256_mul_ps(g0, vW0))));
+				const __m256 y = _mm256_mul_ps(vjac8, _mm256_fmadd_ps(g2, vW7, _mm256_fmadd_ps(g1, vW4, _mm256_mul_ps(g0, vW1))));
+				const __m256 z = _mm256_mul_ps(vjac8, _mm256_fmadd_ps(g2, vW8, _mm256_fmadd_ps(g1, vW5, _mm256_mul_ps(g0, vW2))));
+				const __m256 b0 = _mm256_fmadd_ps(vp9,  run, vp6);
+				const __m256 b1 = _mm256_fmadd_ps(vp10, run, vp7);
+				const __m256 b2 = _mm256_fmadd_ps(vp11, run, vp8);
+				const int dst = jn + n;
+				_mm256_storeu_ps(&J[0][dst], _mm256_fmsub_ps(b1, z, _mm256_mul_ps(b2, y)));
+				_mm256_storeu_ps(&J[1][dst], _mm256_fmsub_ps(b2, x, _mm256_mul_ps(b0, z)));
+				_mm256_storeu_ps(&J[2][dst], _mm256_fmsub_ps(b0, y, _mm256_mul_ps(b1, x)));
+				_mm256_storeu_ps(&J[3][dst], x);
+				_mm256_storeu_ps(&J[4][dst], y);
+				_mm256_storeu_ps(&J[5][dst], z);
+				const __m256 gd = _mm256_fmadd_ps(z, vRe2, _mm256_fmadd_ps(y, vRe1, _mm256_mul_ps(x, vRe0)));
+				_mm256_storeu_ps(&J[6][dst], _mm256_fmadd_ps(gd, _mm256_fmadd_ps(vp3, run, vp0), _mm256_mul_ps(u, vef0)));
+				_mm256_storeu_ps(&J[7][dst], _mm256_fmadd_ps(gd, _mm256_fmadd_ps(vp4, run, vp1), _mm256_mul_ps(u, vef1)));
+				_mm256_storeu_ps(&J[8][dst], _mm256_fmadd_ps(gd, _mm256_fmadd_ps(vp5, run, vp2), _mm256_mul_ps(u, vef2)));
+				_mm256_storeu_ps(&J[9][dst], _mm256_mul_ps(vjac8, u));
 			}
-			// Pass 2: 4-wide XMM FMA Jacobian
-			for (int n = 0; n < m4; n += 4) {
-				__m128 u = _mm_loadu_ps(M[n]), g0 = _mm_loadu_ps(M[n + 1]), g1 = _mm_loadu_ps(M[n + 2]), g2 = _mm_loadu_ps(M[n + 3]);
-				_MM_TRANSPOSE4_PS(u, g0, g1, g2);
-				const __m128 run = _mm_loadu_ps(at + n);
-				const __m128 x = _mm_mul_ps(vjac, _mm_fmadd_ps(g2, _mm_broadcast_ss(W + 6), _mm_fmadd_ps(g1, _mm_broadcast_ss(W + 3), _mm_mul_ps(g0, _mm_broadcast_ss(W)))));
-				const __m128 y = _mm_mul_ps(vjac, _mm_fmadd_ps(g2, _mm_broadcast_ss(W + 7), _mm_fmadd_ps(g1, _mm_broadcast_ss(W + 4), _mm_mul_ps(g0, _mm_broadcast_ss(W + 1)))));
-				const __m128 z = _mm_mul_ps(vjac, _mm_fmadd_ps(g2, _mm_broadcast_ss(W + 8), _mm_fmadd_ps(g1, _mm_broadcast_ss(W + 5), _mm_mul_ps(g0, _mm_broadcast_ss(W + 2)))));
-				const __m128 b0 = _mm_fmadd_ps(_mm_broadcast_ss(p + 9), run, _mm_broadcast_ss(p + 6));
-				const __m128 b1 = _mm_fmadd_ps(_mm_broadcast_ss(p + 10), run, _mm_broadcast_ss(p + 7));
-				const __m128 b2 = _mm_fmadd_ps(_mm_broadcast_ss(p + 11), run, _mm_broadcast_ss(p + 8));
-				_mm_storeu_ps(&J[0][n], _mm_fmsub_ps(b1, z, _mm_mul_ps(b2, y)));
-				_mm_storeu_ps(&J[1][n], _mm_fmsub_ps(b2, x, _mm_mul_ps(b0, z)));
-				_mm_storeu_ps(&J[2][n], _mm_fmsub_ps(b0, y, _mm_mul_ps(b1, x)));
-				_mm_storeu_ps(&J[3][n], x);
-				_mm_storeu_ps(&J[4][n], y);
-				_mm_storeu_ps(&J[5][n], z);
-				const __m128 gd = _mm_fmadd_ps(z, _mm_broadcast_ss(Re + 2), _mm_fmadd_ps(y, _mm_broadcast_ss(Re + 1), _mm_mul_ps(x, _mm_broadcast_ss(Re))));
-				_mm_storeu_ps(&J[6][n], _mm_fmadd_ps(gd, _mm_fmadd_ps(_mm_broadcast_ss(p + 3), run, _mm_broadcast_ss(p)), _mm_mul_ps(u, _mm_broadcast_ss(ef))));
-				_mm_storeu_ps(&J[7][n], _mm_fmadd_ps(gd, _mm_fmadd_ps(_mm_broadcast_ss(p + 4), run, _mm_broadcast_ss(p + 1)), _mm_mul_ps(u, _mm_broadcast_ss(ef + 1))));
-				_mm_storeu_ps(&J[8][n], _mm_fmadd_ps(gd, _mm_fmadd_ps(_mm_broadcast_ss(p + 5), run, _mm_broadcast_ss(p + 2)), _mm_mul_ps(u, _mm_broadcast_ss(ef + 2))));
-				_mm_storeu_ps(&J[9][n], _mm_mul_ps(vjac, u));
-				_mm_storeu_ps(&J[11][n], zero4);
-			}
-			if (m8 > m4) {
-				_mm_storeu_ps(&J[0][m4], zero4); _mm_storeu_ps(&J[1][m4], zero4);
-				_mm_storeu_ps(&J[2][m4], zero4); _mm_storeu_ps(&J[3][m4], zero4);
-				_mm_storeu_ps(&J[4][m4], zero4); _mm_storeu_ps(&J[5][m4], zero4);
-				_mm_storeu_ps(&J[6][m4], zero4); _mm_storeu_ps(&J[7][m4], zero4);
-				_mm_storeu_ps(&J[8][m4], zero4); _mm_storeu_ps(&J[9][m4], zero4);
-				_mm_storeu_ps(&J[11][m4], zero4);
-			}
-			// Pass 3: 8-wide AVX2 FMA Gram matrix accumulation
-			const __m256 z8 = _mm256_setzero_ps();
-			for (int a = 0; a < NJ - 1; a += 2)
-				for (int b = a & ~3; b < NJ; b += 4) {
-					__m256 p0[4] = { z8, z8, z8, z8 };
-					__m256 p1[4] = { z8, z8, z8, z8 };
-					for (int n = 0; n < m8; n += 8) {
-						const __m256 y0 = _mm256_loadu_ps(&J[a][n]), y1 = _mm256_loadu_ps(&J[a + 1][n]);
-						for (int h = 0; h < 4; h++) {
-							const __m256 z = _mm256_loadu_ps(&J[b + h][n]);
-							p0[h] = _mm256_fmadd_ps(y0, z, p0[h]);
-							p1[h] = _mm256_fmadd_ps(y1, z, p1[h]);
-						}
-					}
-					sum4_256_avx2(p0, &S[a][b]);
-					sum4_256_avx2(p1, &S[a + 1][b]);
-				}
+			jn += m;
+			if (jn >= J_BATCH) FLUSH_GRAM();
 		}
 	}
+	if (jn > 0) FLUSH_GRAM();
+#undef FLUSH_GRAM
 	const double scale = S[9][9] > 0 ? S[9][10] / S[9][9] : 1;
 	for (int a = 0; a < 9; a++) {
 		rhs[a] = scale * (S[a][10] - scale * S[a][9]);
@@ -323,30 +424,38 @@ SC_AVX2_FN static int fit_eddy_avx2(const sc_geom *g, const float *acq, const fl
 	const int *d = g->d, n = d[2];
 	const size_t m = (size_t)n + 1;
 	float top = 0;
-	size_t count = 0, nused = 0;
+	size_t nused = 0;
 	memset(coef, 0, K * sizeof(double));
-	__m256 most = _mm256_setzero_ps();
-	size_t idx_i = 0;
-	for (; idx_i + 8 <= g->nv; idx_i += 8) most = _mm256_max_ps(most, _mm256_loadu_ps(pred + idx_i));
-	float mt[8]; _mm256_storeu_ps(mt, most);
-	for (int q = 0; q < 8; q++) top = mt[q] > top ? mt[q] : top;
-	for (; idx_i < g->nv; idx_i++) top = pred[idx_i] > top ? pred[idx_i] : top;
-	const float thr = (float)(0.05 * (double)top);
-	size_t *used = used_ws ? used_ws : SC_NEW(size_t, g->nline);
-	if (!used) return 0;
-	const __m256 vthr = _mm256_set1_ps(thr);
-	for (size_t i = 0; i < g->nline; i++) {
+	size_t nline = g->nline;
+	size_t *used = used_ws ? used_ws : SC_NEW(size_t, nline);
+	float lmax_buf[16384];
+	float *lmax = nline <= 16384 ? lmax_buf : (nline <= ((size_t)1 << 30) ? SC_NEW(float, nline) : NULL);
+	if (!used || !lmax) { if (!used_ws) free(used); if (lmax != lmax_buf) free(lmax); return 0; }
+	// Single-pass scan over pred: record per-line maximum and global maximum (eliminates second full-volume pass).
+	for (size_t i = 0; i < nline; i++) {
 		const float *pr = pred + i * (size_t)n;
-		int c = 0, k = 0;
-		for (; k + 8 <= n; k += 8) {
-			const int mask = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(pr + k), vthr, _CMP_GT_OQ));
-			if (mask) c += __builtin_popcount((unsigned)mask);
-		}
-		for (; k < n; k++) c += pr[k] > thr;
-		if (c) used[nused++] = i;
-		count += (size_t)c;
+		__m256 lm = _mm256_setzero_ps();
+		int k = 0;
+		for (; k + 8 <= n; k += 8) lm = _mm256_max_ps(lm, _mm256_loadu_ps(pr + k));
+		const __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(lm), _mm256_extractf128_ps(lm, 1));
+		const __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+		float lt = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+		for (; k < n; k++) if (pr[k] > lt) lt = pr[k];
+		lmax[i] = lt;
+		if (lt > top) top = lt;
 	}
-	if (count < K + 1) { if (!used_ws) free(used); return 1; }
+	const float thr = (float)(0.05 * (double)top);
+	for (size_t i = 0; i < nline; i++) if (lmax[i] > thr) used[nused++] = i;
+	if (lmax != lmax_buf) free(lmax);
+	if (nused < K + 1) {
+		size_t count = 0;
+		for (size_t l = 0; l < nused; l++) {
+			const float *pr = pred + used[l] * (size_t)n;
+			for (int k = 0; k < n; k++) count += pr[k] > thr;
+		}
+		if (count < K + 1) { if (!used_ws) free(used); return 1; }
+	}
+	const __m256 vthr = _mm256_set1_ps(thr);
 	const size_t pad = m + 9;
 	float *line = line_ws ? line_ws : SC_NEW(float, 4 * pad);
 	int *cell = cell_ws ? cell_ws : SC_NEW(int, pad);
@@ -412,8 +521,9 @@ SC_AVX2_FN static int fit_eddy_avx2(const sc_geom *g, const float *acq, const fl
 				gg = _mm256_add_ps(gg, g2); gb = _mm256_add_ps(gb, g2b); gbb = _mm256_fmadd_ps(g2b, b, gbb);
 				gr = _mm256_add_ps(gr, g1); grb = _mm256_fmadd_ps(g1, b, grb);
 			}
-			double s0 = hsum256_ps_to_f64(gg), s1 = hsum256_ps_to_f64(gb), r0 = hsum256_ps_to_f64(gr);
-			double s2 = hsum256_ps_to_f64(gbb), r1 = hsum256_ps_to_f64(grb);
+			double h4[4];
+			_mm256_storeu_pd(h4, hsum4_256_avx2((const __m256[4]){ gg, gb, gr, gbb }));
+			double s0 = h4[0], s1 = h4[1], r0 = h4[2], s2 = h4[3], r1 = hsum256_ps_to_f64(grb);
 			for (; k < n; k++) {
 				const float pv = p[k];
 				if (!(pv > thr)) continue;
@@ -515,17 +625,27 @@ SC_AVX2_FN static void joint_resample_avx2(const sc_geom *g, const float *raw, c
 				}
 				const size_t corner = (size_t)t[0].base * s0 + (size_t)t[1].base * s1 + (size_t)t[2].base;
 				const ptrdiff_t safe_hi = (ptrdiff_t)g->nv - (ptrdiff_t)(corner + side[3]) - 8;
+				const ptrdiff_t safe_hi16 = safe_hi - 8;
 				const float *near[4], *fnear[4];
 				for (int r = 0; r < 4; r++) { near[r] = raw + corner + side[r]; fnear[r] = fg ? fg + corner + side[r] : NULL; }
 				const __m256i max_q = _mm256_set1_epi32(rlen - 1);
 				const __m256i winmask = _mm256_set1_epi32(~7);
+				const __m256i winmask16 = _mm256_set1_epi32(~15);
+				const int all_inside = t[0].inside & t[1].inside & t[2].inside;
 				for (int q = 0; q < rlen; q += 8) {
 					const int left = rlen - q;
 					__m256i ahead = _mm256_add_epi32(_mm256_set1_epi32(q), ramp8);
 					if (left < 8) ahead = _mm256_min_epi32(ahead, max_q);
 					const __m256 at = _mm256_cvtepi32_ps(ahead);
 					__m256i c0, c1, c2;
-					const __m256 wx = track8_cells(&t[0], at, &c0), wy = track8_cells(&t[1], at, &c1);
+					__m256 wx, wy;
+					if (all_inside) {
+						const __m256 x0 = _mm256_fmadd_ps(t[0].dx, at, t[0].x), f0 = _mm256_floor_ps(x0); c0 = _mm256_cvttps_epi32(f0); wx = _mm256_sub_ps(x0, f0);
+						const __m256 x1 = _mm256_fmadd_ps(t[1].dx, at, t[1].x), f1 = _mm256_floor_ps(x1); c1 = _mm256_cvttps_epi32(f1); wy = _mm256_sub_ps(x1, f1);
+					} else {
+						wx = track8_cells(&t[0], at, &c0);
+						wy = track8_cells(&t[1], at, &c1);
+					}
 					const __m256 xy = _mm256_mul_ps(wx, wy);
 					const __m256 w[4] = {
 						_mm256_add_ps(_mm256_sub_ps(_mm256_sub_ps(one, wx), wy), xy),
@@ -534,12 +654,22 @@ SC_AVX2_FN static void joint_resample_avx2(const sc_geom *g, const float *raw, c
 					const __m256i in = _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(c0, n0), _mm256_mullo_epi32(c1, n1)), ahead);
 					__m256 shift = none, scale = jac;
 					if (fg) {
-						const __m256 wz = track8_cells(&t[2], at, &c2);
+						__m256 wz;
+						if (all_inside) {
+							const __m256 x2 = _mm256_fmadd_ps(t[2].dx, at, t[2].x), f2 = _mm256_floor_ps(x2); c2 = _mm256_cvttps_epi32(f2); wz = _mm256_sub_ps(x2, f2);
+						} else {
+							wz = track8_cells(&t[2], at, &c2);
+						}
 						const __m256i cell = _mm256_add_epi32(in, c2);
 						int first;
-						__m256 v0 = none, v1 = none, v2 = none, v3 = none;
+						__m256 v0, v1, v2, v3;
 						if (consecutive8(cell, &first)) {
-							for (int r = 0; r < 4; r++) {
+							const float *f0p = fnear[0] + first, *df0p = f0p + g->nv;
+							v0 = _mm256_mul_ps(w[0], _mm256_loadu_ps(f0p));
+							v1 = _mm256_mul_ps(w[0], _mm256_loadu_ps(f0p + 1));
+							v2 = _mm256_mul_ps(w[0], _mm256_loadu_ps(df0p));
+							v3 = _mm256_mul_ps(w[0], _mm256_loadu_ps(df0p + 1));
+							for (int r = 1; r < 4; r++) {
 								const float *f = fnear[r] + first, *df = f + g->nv;
 								v0 = _mm256_fmadd_ps(w[r], _mm256_loadu_ps(f), v0);
 								v1 = _mm256_fmadd_ps(w[r], _mm256_loadu_ps(f + 1), v1);
@@ -549,6 +679,7 @@ SC_AVX2_FN static void joint_resample_avx2(const sc_geom *g, const float *raw, c
 						} else {
 							const __m256i delta = _mm256_sub_epi32(cell, _mm256_set1_epi32(first));
 							if (_mm256_testz_si256(delta, winmask) && (ptrdiff_t)first < safe_hi) {
+								v0 = v1 = v2 = v3 = none;
 								for (int r = 0; r < 4; r++) {
 									const float *f = fnear[r] + first, *df = f + g->nv;
 									v0 = _mm256_fmadd_ps(w[r], _mm256_permutevar8x32_ps(_mm256_loadu_ps(f), delta), v0);
@@ -557,6 +688,7 @@ SC_AVX2_FN static void joint_resample_avx2(const sc_geom *g, const float *raw, c
 									v3 = _mm256_fmadd_ps(w[r], _mm256_permutevar8x32_ps(_mm256_loadu_ps(df + 1), delta), v3);
 								}
 							} else {
+								v0 = v1 = v2 = v3 = none;
 								int32_t idx[8]; _mm256_storeu_si256((__m256i *)idx, cell);
 								for (int r = 0; r < 4; r++) {
 									__m256 a0, b0, a1, b1;
@@ -573,10 +705,13 @@ SC_AVX2_FN static void joint_resample_avx2(const sc_geom *g, const float *raw, c
 					}
 					const __m256 wz = track8_clamped(&t[2], at, shift, &c2);
 					const __m256i cell = _mm256_add_epi32(in, c2);
-					__m256 a = none, b = none;
+					__m256 a, b;
 					int first;
 					if (consecutive8(cell, &first)) {
-						for (int r = 0; r < 4; r++) {
+						const float *v0p = near[0] + first;
+						a = _mm256_mul_ps(w[0], _mm256_loadu_ps(v0p));
+						b = _mm256_mul_ps(w[0], _mm256_loadu_ps(v0p + 1));
+						for (int r = 1; r < 4; r++) {
 							const float *v = near[r] + first;
 							a = _mm256_fmadd_ps(w[r], _mm256_loadu_ps(v), a);
 							b = _mm256_fmadd_ps(w[r], _mm256_loadu_ps(v + 1), b);
@@ -584,12 +719,28 @@ SC_AVX2_FN static void joint_resample_avx2(const sc_geom *g, const float *raw, c
 					} else {
 						const __m256i delta = _mm256_sub_epi32(cell, _mm256_set1_epi32(first));
 						if (_mm256_testz_si256(delta, winmask) && (ptrdiff_t)first < safe_hi) {
-							for (int r = 0; r < 4; r++) {
+							const float *v0p = near[0] + first;
+							a = _mm256_mul_ps(w[0], _mm256_permutevar8x32_ps(_mm256_loadu_ps(v0p), delta));
+							b = _mm256_mul_ps(w[0], _mm256_permutevar8x32_ps(_mm256_loadu_ps(v0p + 1), delta));
+							for (int r = 1; r < 4; r++) {
 								const float *v = near[r] + first;
 								a = _mm256_fmadd_ps(w[r], _mm256_permutevar8x32_ps(_mm256_loadu_ps(v), delta), a);
 								b = _mm256_fmadd_ps(w[r], _mm256_permutevar8x32_ps(_mm256_loadu_ps(v + 1), delta), b);
 							}
+						} else if (_mm256_testz_si256(delta, winmask16) && (ptrdiff_t)first < safe_hi16) {
+							const __m256 hi_sel = _mm256_castsi256_ps(_mm256_slli_epi32(delta, 28));
+							a = b = none;
+							for (int r = 0; r < 4; r++) {
+								const float *v = near[r] + first;
+								const __m256 ar = _mm256_blendv_ps(_mm256_permutevar8x32_ps(_mm256_loadu_ps(v), delta),
+								                                   _mm256_permutevar8x32_ps(_mm256_loadu_ps(v + 8), delta), hi_sel);
+								const __m256 br = _mm256_blendv_ps(_mm256_permutevar8x32_ps(_mm256_loadu_ps(v + 1), delta),
+								                                   _mm256_permutevar8x32_ps(_mm256_loadu_ps(v + 9), delta), hi_sel);
+								a = _mm256_fmadd_ps(w[r], ar, a);
+								b = _mm256_fmadd_ps(w[r], br, b);
+							}
 						} else {
+							a = b = none;
 							int32_t idx[8]; _mm256_storeu_si256((__m256i *)idx, cell);
 							for (int r = 0; r < 4; r++) {
 								__m256 ar, br;

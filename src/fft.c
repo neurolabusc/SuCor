@@ -136,6 +136,50 @@ static void cross_task(size_t i0, size_t i1, void *arg, void *ws) {
 }
 
 #ifdef SC_AVX2
+SC_AVX2_FN static inline void to_lanes_avx2(double *restrict l, const double *x, size_t step, int n) {
+	for (int j = 0; j < n; j++) {
+		const double *s = x + (size_t)j * step;
+		_mm256_storeu_pd(l + j * LANES,     _mm256_loadu_pd(s));
+		_mm256_storeu_pd(l + j * LANES + 4, _mm256_loadu_pd(s + 4));
+	}
+}
+SC_AVX2_FN static inline void from_lanes_avx2(double *restrict x, const double *l, size_t step, int n) {
+	for (int j = 0; j < n; j++) {
+		double *d = x + (size_t)j * step;
+		_mm256_storeu_pd(d,     _mm256_loadu_pd(l + j * LANES));
+		_mm256_storeu_pd(d + 4, _mm256_loadu_pd(l + j * LANES + 4));
+	}
+}
+SC_AVX2_FN static void cross_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const fft_ctx *c = (const fft_ctx *)arg;
+	const plan *p = &c->f->ax[c->axis];
+	const int n = p->n, nb = c->f->d[2] / 2 + 1, nblk = (nb + LANES - 1) / LANES;
+	const size_t row = (size_t)nb, plane = row * (size_t)c->f->d[1];
+	const size_t step = c->axis ? row : plane, unit = c->axis ? plane : row;
+	double *lr = (double *)ws, *li = lr + (size_t)n * LANES, *t = li + (size_t)n * LANES;
+	for (size_t idx = i0; idx < i1; idx++) {
+		const size_t u = idx / (size_t)nblk;
+		const int b = (int)(idx % (size_t)nblk) * LANES;
+		const int m = nb - b < LANES ? nb - b : LANES;
+		double *re = c->re + u * unit + b, *im = c->im + u * unit + b;
+		const double *sr = c->sre ? c->sre + u * unit + b : re, *si = c->sim ? c->sim + u * unit + b : im;
+		const size_t part = (size_t)m * sizeof(double);
+		if (m == LANES) { to_lanes_avx2(lr, sr, step, n); to_lanes_avx2(li, si, step, n); }
+		else {
+			memset(lr, 0, 2 * (size_t)n * LANES * sizeof(double));
+			to_lanes(lr, sr, step, n, part); to_lanes(li, si, step, n, part);
+		}
+		if (!c->fn) fft_avx2(p, lr, li, c->sgn, t);
+		else {
+			if (c->fwd) fft_avx2(p, lr, li, -1.0, t);
+			c->fn(c->arg, (int)u, b, m, lr, li);
+			if (c->inv) fft_avx2(p, lr, li, 1.0, t);
+		}
+		if (m == LANES) { from_lanes_avx2(re, lr, step, n); from_lanes_avx2(im, li, step, n); }
+		else { from_lanes(re, lr, step, n, part); from_lanes(im, li, step, n, part); }
+	}
+}
+
 SC_AVX2_FN static inline void transpose4x4_pd(__m256d *r0, __m256d *r1, __m256d *r2, __m256d *r3) {
 	const __m256d t0 = _mm256_unpacklo_pd(*r0, *r1), t1 = _mm256_unpackhi_pd(*r0, *r1);
 	const __m256d t2 = _mm256_unpacklo_pd(*r2, *r3), t3 = _mm256_unpackhi_pd(*r2, *r3);
@@ -180,6 +224,56 @@ SC_AVX2_FN static void real_task_avx2(size_t i0, size_t i1, void *arg, void *ws)
 				for (; j < n; j++) {
 					lr[j * LANES + loff + 0] = r0[j]; lr[j * LANES + loff + 1] = r1[j]; lr[j * LANES + loff + 2] = r2[j]; lr[j * LANES + loff + 3] = r3[j];
 					li[j * LANES + loff + 0] = i0p[j]; li[j * LANES + loff + 1] = i1p[j]; li[j * LANES + loff + 2] = i2p[j]; li[j * LANES + loff + 3] = i3p[j];
+				}
+			}
+		} else if (!c->x && full) {
+			for (int l = 0; l < LANES; l++) {
+				const size_t r0 = base_r + 2 * (size_t)l;
+				const double *ar = c->re + r0 * (size_t)nb, *ai = c->im + r0 * (size_t)nb;
+				lr[l] = ar[0] - ai[nb];
+				li[l] = ai[0] + ar[nb];
+			}
+			for (int blk = 0; blk < 2; blk++) {
+				const int loff = blk * 4;
+				const size_t r0 = base_r + 2 * (size_t)loff;
+				const double *er0 = c->re + (r0 + 0) * (size_t)nb, *ei0 = c->im + (r0 + 0) * (size_t)nb;
+				const double *er1 = c->re + (r0 + 2) * (size_t)nb, *ei1 = c->im + (r0 + 2) * (size_t)nb;
+				const double *er2 = c->re + (r0 + 4) * (size_t)nb, *ei2 = c->im + (r0 + 4) * (size_t)nb;
+				const double *er3 = c->re + (r0 + 6) * (size_t)nb, *ei3 = c->im + (r0 + 6) * (size_t)nb;
+				int k = 1;
+				for (; k + 4 <= nb - 1; k += 4) {
+					__m256d xr0 = _mm256_loadu_pd(er0 + k), xr1 = _mm256_loadu_pd(er1 + k), xr2 = _mm256_loadu_pd(er2 + k), xr3 = _mm256_loadu_pd(er3 + k);
+					__m256d xi0 = _mm256_loadu_pd(ei0 + k), xi1 = _mm256_loadu_pd(ei1 + k), xi2 = _mm256_loadu_pd(ei2 + k), xi3 = _mm256_loadu_pd(ei3 + k);
+					__m256d zr0 = _mm256_loadu_pd(er0 + nb + k), zr1 = _mm256_loadu_pd(er1 + nb + k), zr2 = _mm256_loadu_pd(er2 + nb + k), zr3 = _mm256_loadu_pd(er3 + nb + k);
+					__m256d zi0 = _mm256_loadu_pd(ei0 + nb + k), zi1 = _mm256_loadu_pd(ei1 + nb + k), zi2 = _mm256_loadu_pd(ei2 + nb + k), zi3 = _mm256_loadu_pd(ei3 + nb + k);
+					transpose4x4_pd(&xr0, &xr1, &xr2, &xr3); transpose4x4_pd(&xi0, &xi1, &xi2, &xi3);
+					transpose4x4_pd(&zr0, &zr1, &zr2, &zr3); transpose4x4_pd(&zi0, &zi1, &zi2, &zi3);
+					_mm256_storeu_pd(lr + (k + 0) * LANES + loff, _mm256_sub_pd(xr0, zi0));
+					_mm256_storeu_pd(li + (k + 0) * LANES + loff, _mm256_add_pd(xi0, zr0));
+					_mm256_storeu_pd(lr + (n - k - 0) * LANES + loff, _mm256_add_pd(xr0, zi0));
+					_mm256_storeu_pd(li + (n - k - 0) * LANES + loff, _mm256_sub_pd(zr0, xi0));
+					_mm256_storeu_pd(lr + (k + 1) * LANES + loff, _mm256_sub_pd(xr1, zi1));
+					_mm256_storeu_pd(li + (k + 1) * LANES + loff, _mm256_add_pd(xi1, zr1));
+					_mm256_storeu_pd(lr + (n - k - 1) * LANES + loff, _mm256_add_pd(xr1, zi1));
+					_mm256_storeu_pd(li + (n - k - 1) * LANES + loff, _mm256_sub_pd(zr1, xi1));
+					_mm256_storeu_pd(lr + (k + 2) * LANES + loff, _mm256_sub_pd(xr2, zi2));
+					_mm256_storeu_pd(li + (k + 2) * LANES + loff, _mm256_add_pd(xi2, zr2));
+					_mm256_storeu_pd(lr + (n - k - 2) * LANES + loff, _mm256_add_pd(xr2, zi2));
+					_mm256_storeu_pd(li + (n - k - 2) * LANES + loff, _mm256_sub_pd(zr2, xi2));
+					_mm256_storeu_pd(lr + (k + 3) * LANES + loff, _mm256_sub_pd(xr3, zi3));
+					_mm256_storeu_pd(li + (k + 3) * LANES + loff, _mm256_add_pd(xi3, zr3));
+					_mm256_storeu_pd(lr + (n - k - 3) * LANES + loff, _mm256_add_pd(xr3, zi3));
+					_mm256_storeu_pd(li + (n - k - 3) * LANES + loff, _mm256_sub_pd(zr3, xi3));
+				}
+				for (; k < nb; k++) {
+					for (int h = 0; h < 4; h++) {
+						const double *ar = c->re + (r0 + 2 * (size_t)h) * (size_t)nb, *ai = c->im + (r0 + 2 * (size_t)h) * (size_t)nb;
+						const double xr = ar[k], xi = ai[k], zr = ar[nb + k], zi = ai[nb + k];
+						lr[(n - k) * LANES + loff + h] = xr + zi;
+						li[(n - k) * LANES + loff + h] = zr - xi;
+						lr[k * LANES + loff + h] = xr - zi;
+						li[k * LANES + loff + h] = xi + zr;
+					}
 				}
 			}
 		} else {
@@ -259,6 +353,67 @@ SC_AVX2_FN static void real_task_avx2(size_t i0, size_t i1, void *arg, void *ws)
 				const __m256d s4 = _mm256_add_pd(dacc0, dacc1);
 				double tmp[2]; _mm_storeu_pd(tmp, _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1)));
 				udot += tmp[0] + tmp[1];
+			}
+		} else if (c->x && full) {
+			const __m256d vhalf = _mm256_set1_pd(0.5);
+			for (int l = 0; l < LANES; l++) {
+				const size_t r0 = base_r + 2 * (size_t)l;
+				double *ar = c->re + r0 * (size_t)nb, *ai = c->im + r0 * (size_t)nb;
+				ar[0] = 0.5 * (lr[l] + lr[l]);
+				ai[0] = 0.5 * (li[l] - li[l]);
+				ar[nb] = 0.5 * (li[l] + li[l]);
+				ai[nb] = 0.5 * (lr[l] - lr[l]);
+			}
+			for (int blk = 0; blk < 2; blk++) {
+				const int loff = blk * 4;
+				const size_t r0 = base_r + 2 * (size_t)loff;
+				double *er0 = c->re + (r0 + 0) * (size_t)nb, *ei0 = c->im + (r0 + 0) * (size_t)nb;
+				double *er1 = c->re + (r0 + 2) * (size_t)nb, *ei1 = c->im + (r0 + 2) * (size_t)nb;
+				double *er2 = c->re + (r0 + 4) * (size_t)nb, *ei2 = c->im + (r0 + 4) * (size_t)nb;
+				double *er3 = c->re + (r0 + 6) * (size_t)nb, *ei3 = c->im + (r0 + 6) * (size_t)nb;
+				int k = 1;
+				for (; k + 4 <= nb; k += 4) {
+					__m256d a0, a1, a2, a3, b0, b1, b2, b3, g0, g1, g2, g3, d0, d1, d2, d3;
+					{
+						const __m256d xr = _mm256_loadu_pd(lr + (k + 0) * LANES + loff), xi = _mm256_loadu_pd(li + (k + 0) * LANES + loff);
+						const __m256d zr = _mm256_loadu_pd(lr + (n - k - 0) * LANES + loff), zi = _mm256_loadu_pd(li + (n - k - 0) * LANES + loff);
+						a0 = _mm256_mul_pd(vhalf, _mm256_add_pd(xr, zr)); b0 = _mm256_mul_pd(vhalf, _mm256_sub_pd(xi, zi));
+						g0 = _mm256_mul_pd(vhalf, _mm256_add_pd(xi, zi)); d0 = _mm256_mul_pd(vhalf, _mm256_sub_pd(zr, xr));
+					}
+					{
+						const __m256d xr = _mm256_loadu_pd(lr + (k + 1) * LANES + loff), xi = _mm256_loadu_pd(li + (k + 1) * LANES + loff);
+						const __m256d zr = _mm256_loadu_pd(lr + (n - k - 1) * LANES + loff), zi = _mm256_loadu_pd(li + (n - k - 1) * LANES + loff);
+						a1 = _mm256_mul_pd(vhalf, _mm256_add_pd(xr, zr)); b1 = _mm256_mul_pd(vhalf, _mm256_sub_pd(xi, zi));
+						g1 = _mm256_mul_pd(vhalf, _mm256_add_pd(xi, zi)); d1 = _mm256_mul_pd(vhalf, _mm256_sub_pd(zr, xr));
+					}
+					{
+						const __m256d xr = _mm256_loadu_pd(lr + (k + 2) * LANES + loff), xi = _mm256_loadu_pd(li + (k + 2) * LANES + loff);
+						const __m256d zr = _mm256_loadu_pd(lr + (n - k - 2) * LANES + loff), zi = _mm256_loadu_pd(li + (n - k - 2) * LANES + loff);
+						a2 = _mm256_mul_pd(vhalf, _mm256_add_pd(xr, zr)); b2 = _mm256_mul_pd(vhalf, _mm256_sub_pd(xi, zi));
+						g2 = _mm256_mul_pd(vhalf, _mm256_add_pd(xi, zi)); d2 = _mm256_mul_pd(vhalf, _mm256_sub_pd(zr, xr));
+					}
+					{
+						const __m256d xr = _mm256_loadu_pd(lr + (k + 3) * LANES + loff), xi = _mm256_loadu_pd(li + (k + 3) * LANES + loff);
+						const __m256d zr = _mm256_loadu_pd(lr + (n - k - 3) * LANES + loff), zi = _mm256_loadu_pd(li + (n - k - 3) * LANES + loff);
+						a3 = _mm256_mul_pd(vhalf, _mm256_add_pd(xr, zr)); b3 = _mm256_mul_pd(vhalf, _mm256_sub_pd(xi, zi));
+						g3 = _mm256_mul_pd(vhalf, _mm256_add_pd(xi, zi)); d3 = _mm256_mul_pd(vhalf, _mm256_sub_pd(zr, xr));
+					}
+					transpose4x4_pd(&a0, &a1, &a2, &a3); transpose4x4_pd(&b0, &b1, &b2, &b3);
+					transpose4x4_pd(&g0, &g1, &g2, &g3); transpose4x4_pd(&d0, &d1, &d2, &d3);
+					_mm256_storeu_pd(er0 + k, a0); _mm256_storeu_pd(er1 + k, a1); _mm256_storeu_pd(er2 + k, a2); _mm256_storeu_pd(er3 + k, a3);
+					_mm256_storeu_pd(ei0 + k, b0); _mm256_storeu_pd(ei1 + k, b1); _mm256_storeu_pd(ei2 + k, b2); _mm256_storeu_pd(ei3 + k, b3);
+					_mm256_storeu_pd(er0 + nb + k, g0); _mm256_storeu_pd(er1 + nb + k, g1); _mm256_storeu_pd(er2 + nb + k, g2); _mm256_storeu_pd(er3 + nb + k, g3);
+					_mm256_storeu_pd(ei0 + nb + k, d0); _mm256_storeu_pd(ei1 + nb + k, d1); _mm256_storeu_pd(ei2 + nb + k, d2); _mm256_storeu_pd(ei3 + nb + k, d3);
+				}
+				for (; k < nb; k++) {
+					const int q = n - k;
+					for (int h = 0; h < 4; h++) {
+						double *ar = c->re + (r0 + 2 * (size_t)h) * (size_t)nb, *ai = c->im + (r0 + 2 * (size_t)h) * (size_t)nb;
+						const double xr = lr[k * LANES + loff + h], xi = li[k * LANES + loff + h], zr = lr[q * LANES + loff + h], zi = li[q * LANES + loff + h];
+						ar[k] = 0.5 * (xr + zr); ai[k] = 0.5 * (xi - zi);
+						ar[nb + k] = 0.5 * (xi + zi); ai[nb + k] = 0.5 * (zr - xr);
+					}
+				}
 			}
 		} else {
 			for (int l = 0; l < LANES; l++) {
@@ -489,6 +644,9 @@ static int run(fft_ctx *c, int axis, sc_pool *p) {
 		return sc_parallel(p, nu, real_task, c, ws);
 	}
 	const size_t nblk = (size_t)((d[2] / 2 + 1 + LANES - 1) / LANES);
+#ifdef SC_AVX2
+	if (sc_avx2()) return sc_parallel(p, (size_t)d[1 - axis] * nblk, cross_task_avx2, c, ws);
+#endif
 	return sc_parallel(p, (size_t)d[1 - axis] * nblk, cross_task, c, ws);
 }
 

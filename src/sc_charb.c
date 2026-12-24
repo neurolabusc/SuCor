@@ -10,6 +10,7 @@ typedef double pair __attribute__((vector_size(16))); // two lanes, as Neon and 
 static const signed char edge_lo[NEDGE][3] = { {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,1,0}, {0,0,0}, {0,0,1}, {0,0,0}, {0,0,1} };
 static const signed char edge_hi[NEDGE][3] = { {1,0,0}, {0,1,0}, {0,0,1}, {1,1,0}, {1,0,0}, {1,0,1}, {1,0,0}, {0,1,1}, {0,1,0} };
 
+// Count the same differences that fill emits, including when subtraction yields NaN.
 #define CROSS_GRAD_SD(NAME, REAL, MAD) \
 typedef struct { const REAL *u; const int *d; size_t s0, s1; size_t *off0, *off1; double *tmp; } NAME##_ctx; \
 static void NAME##_count(size_t i0, size_t i1, void *arg, void *ws) { \
@@ -20,8 +21,8 @@ static void NAME##_count(size_t i0, size_t i1, void *arg, void *ws) { \
 		const REAL *r = c->u + i * s0; \
 		size_t m0 = 0, m1 = 0; \
 		if ((int)i + 1 < c->d[0]) \
-			for (size_t q = 0; q < s0; q++) m0 += r[q + s0] != r[q]; \
-		for (size_t q = 0; q + s1 < s0; q++) m1 += r[q + s1] != r[q]; \
+			for (size_t q = 0; q < s0; q++) m0 += (r[q + s0] - r[q]) != 0; \
+		for (size_t q = 0; q + s1 < s0; q++) m1 += (r[q + s1] - r[q]) != 0; \
 		c->off0[i] = m0; c->off1[i] = m1; \
 	} \
 } \
@@ -60,12 +61,134 @@ double NAME(const REAL *u, const int d[3], double *tmp, sc_pool *p) { \
 	} \
 	return m < 10 ? 0.0 : MAD(tmp, m, p); \
 }
+#ifdef SC_AVX2
+typedef struct { const double *u; const int *d; size_t s0, s1; size_t *off0, *off1; double *tmp; } cgsd_d_ctx;
+SC_AVX2_FN static void cgsd_d_count_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const cgsd_d_ctx *c = (const cgsd_d_ctx *)arg;
+	const size_t s0 = c->s0, s1 = c->s1;
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		const double *r = c->u + i * s0;
+		size_t m0 = 0, m1 = 0;
+		if ((int)i + 1 < c->d[0]) {
+			size_t q = 0;
+			for (; q + 4 <= s0; q += 4)
+				m0 += (size_t)__builtin_popcount((unsigned)_mm256_movemask_pd(_mm256_cmp_pd(_mm256_sub_pd(_mm256_loadu_pd(r + q + s0), _mm256_loadu_pd(r + q)), _mm256_setzero_pd(), _CMP_NEQ_UQ)));
+			for (; q < s0; q++) m0 += (r[q + s0] - r[q]) != 0;
+		}
+		{
+			size_t q = 0;
+			for (; q + 4 + s1 <= s0; q += 4)
+				m1 += (size_t)__builtin_popcount((unsigned)_mm256_movemask_pd(_mm256_cmp_pd(_mm256_sub_pd(_mm256_loadu_pd(r + q + s1), _mm256_loadu_pd(r + q)), _mm256_setzero_pd(), _CMP_NEQ_UQ)));
+			for (; q + s1 < s0; q++) m1 += (r[q + s1] - r[q]) != 0;
+		}
+		c->off0[i] = m0; c->off1[i] = m1;
+	}
+}
+SC_AVX2_FN static void cgsd_d_fill_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const cgsd_d_ctx *c = (const cgsd_d_ctx *)arg;
+	const size_t s0 = c->s0, s1 = c->s1;
+	const __m256d z = _mm256_setzero_pd();
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		const double *r = c->u + i * s0;
+		if ((int)i + 1 < c->d[0]) {
+			double *o = c->tmp + c->off0[i];
+			size_t q = 0;
+			for (; q + 4 <= s0; q += 4) {
+				const __m256d d = _mm256_sub_pd(_mm256_loadu_pd(r + q + s0), _mm256_loadu_pd(r + q));
+				const int mask = _mm256_movemask_pd(_mm256_cmp_pd(d, z, _CMP_NEQ_UQ));
+				if (mask == 0xF) { _mm256_storeu_pd(o, d); o += 4; }
+				else if (mask) {
+					double t[4]; _mm256_storeu_pd(t, d);
+					if (mask & 1) *o++ = t[0];
+					if (mask & 2) *o++ = t[1];
+					if (mask & 4) *o++ = t[2];
+					if (mask & 8) *o++ = t[3];
+				}
+			}
+			for (; q < s0; q++) { const double v = r[q + s0] - r[q]; if (v != 0) *o++ = v; }
+		}
+		{
+			double *o = c->tmp + c->off1[i];
+			size_t q = 0;
+			for (; q + 4 + s1 <= s0; q += 4) {
+				const __m256d d = _mm256_sub_pd(_mm256_loadu_pd(r + q + s1), _mm256_loadu_pd(r + q));
+				const int mask = _mm256_movemask_pd(_mm256_cmp_pd(d, z, _CMP_NEQ_UQ));
+				if (mask == 0xF) { _mm256_storeu_pd(o, d); o += 4; }
+				else if (mask) {
+					double t[4]; _mm256_storeu_pd(t, d);
+					if (mask & 1) *o++ = t[0];
+					if (mask & 2) *o++ = t[1];
+					if (mask & 4) *o++ = t[2];
+					if (mask & 8) *o++ = t[3];
+				}
+			}
+			for (; q + s1 < s0; q++) { const double v = r[q + s1] - r[q]; if (v != 0) *o++ = v; }
+		}
+	}
+}
+#endif
+
 CROSS_GRAD_SD(sc_cross_grad_sd_f, float, sc_mad_sd_f)
-CROSS_GRAD_SD(sc_cross_grad_sd_d, double, sc_mad_sd)
+CROSS_GRAD_SD(sc_cross_grad_sd_d_base, double, sc_mad_sd)
+
+double sc_cross_grad_sd_d(const double *u, const int d[3], double *tmp, sc_pool *p) {
+#ifdef SC_AVX2
+	const size_t s0 = (size_t)d[1] * (size_t)d[2], s1 = (size_t)d[2], nv = (size_t)d[0] * s0;
+	if (p && nv >= 32768 && sc_avx2()) {
+		size_t *offs = SC_NEW(size_t, 2 * (size_t)d[0]);
+		if (offs) {
+			cgsd_d_ctx c = { u, d, s0, s1, offs, offs + d[0], tmp };
+			sc_parallel(p, (size_t)d[0], cgsd_d_count_avx2, &c, 0);
+			size_t m = 0;
+			for (int i = 0; i < d[0]; i++) { const size_t k = c.off0[i]; c.off0[i] = m; m += k; }
+			for (int i = 0; i < d[0]; i++) { const size_t k = c.off1[i]; c.off1[i] = m; m += k; }
+			sc_parallel(p, (size_t)d[0], cgsd_d_fill_avx2, &c, 0);
+			free(offs);
+			return m < 10 ? 0.0 : sc_mad_sd(tmp, m, p);
+		}
+	}
+#endif
+	return sc_cross_grad_sd_d_base(u, d, tmp, p);
+}
 
 // First differences along one axis that end on a valid line.
-static size_t valid_diffs(const double *f, const unsigned char *valid, const int d[3], int ax, double *t) {
+typedef struct { const double *f; const unsigned char *valid; const int *d; size_t s[3]; int ax; size_t *offs; double *t; } vdiff_ctx;
+static void vdiff_fill_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const vdiff_ctx *c = (const vdiff_ctx *)arg;
+	const int *d = c->d, ax = c->ax, j0 = ax == 1, k0 = ax == 2;
+	const ptrdiff_t back = (ptrdiff_t)c->s[ax];
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		if (ax == 0 && i == 0) continue;
+		double *o = c->t + c->offs[i];
+		for (int j = j0; j < d[1]; j++) {
+			if (!c->valid[i * (size_t)d[1] + (size_t)j]) continue;
+			const double *r = c->f + i * c->s[0] + (size_t)j * c->s[1];
+			for (int k = k0; k < d[2]; k++) *o++ = r[k] - r[(ptrdiff_t)k - back];
+		}
+	}
+}
+static size_t valid_diffs(const double *f, const unsigned char *valid, const int d[3], int ax, double *t, sc_pool *p) {
 	const size_t s[3] = { (size_t)d[1] * (size_t)d[2], (size_t)d[2], 1 };
+	if (p && (size_t)d[0] * s[0] >= 32768) {
+		size_t *offs = SC_NEW(size_t, (size_t)d[0]);
+		if (offs) {
+			size_t m = 0;
+			const size_t len = (size_t)(d[2] - (ax == 2));
+			for (int i = 0; i < d[0]; i++) {
+				offs[i] = m;
+				if (ax == 0 && i == 0) continue;
+				for (int j = ax == 1; j < d[1]; j++)
+					if (valid[(size_t)i * (size_t)d[1] + (size_t)j]) m += len;
+			}
+			vdiff_ctx c = { f, valid, d, { s[0], s[1], s[2] }, ax, offs, t };
+			sc_parallel(p, (size_t)d[0], vdiff_fill_task, &c, 0);
+			free(offs);
+			return m;
+		}
+	}
 	size_t m = 0;
 	for (int i = ax == 0; i < d[0]; i++)
 		for (int j = ax == 1; j < d[1]; j++) {
@@ -83,14 +206,14 @@ static void field_noise(const double *f, const unsigned char *valid, const int d
 	size_t m = 0;
 	int missing = 0;
 	for (int ax = 0; ax < 3; ax++) {
-		const size_t k = valid_diffs(f, valid, d, ax, t);
+		const size_t k = valid_diffs(f, valid, d, ax, t, p);
 		sd[ax] = k < 10 ? -1 : diff_noise(t, k, p);
 		missing += k < 10;
 	}
 	if (!missing) return;
 	double all;
 	if (missing < 3) {
-		for (int ax = 0; ax < 3; ax++) if (sd[ax] > 0) m += valid_diffs(f, valid, d, ax, t + m);
+		for (int ax = 0; ax < 3; ax++) if (sd[ax] > 0) m += valid_diffs(f, valid, d, ax, t + m, p);
 		all = diff_noise(t, m, p);
 	} else {
 		const size_t nv = (size_t)d[0] * (size_t)d[1] * (size_t)d[2];
@@ -184,6 +307,38 @@ static double edge_lambda(const charb *c, int e) {
 	return na == 1 ? l : 0.25 * sqrt(l);
 }
 
+#ifdef SC_AVX2
+SC_AVX2_FN static double weight_fly_line_avx2(const double *a, const double *b, int m, double dl, double dd, double len2) {
+	const __m256d vdd = _mm256_set1_pd(dd), vlen = _mm256_set1_pd(len2), vinv = _mm256_set1_pd(1.0 / dl);
+	const __m256d vhalf = _mm256_set1_pd(0.5), v3h = _mm256_set1_pd(1.5);
+	__m256d vs0 = _mm256_setzero_pd(), vs1 = _mm256_setzero_pd();
+	int k = 0;
+	for (; k + 8 <= m; k += 8) {
+		const __m256d t0 = _mm256_sub_pd(_mm256_loadu_pd(a + k),     _mm256_loadu_pd(b + k));
+		const __m256d t1 = _mm256_sub_pd(_mm256_loadu_pd(a + k + 4), _mm256_loadu_pd(b + k + 4));
+		const __m256d s0 = _mm256_fmadd_pd(_mm256_mul_pd(t0, t0), vlen, vdd);
+		const __m256d s1 = _mm256_fmadd_pd(_mm256_mul_pd(t1, t1), vlen, vdd);
+		const __m256 sf = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(s0)), _mm256_cvtpd_ps(s1), 1);
+		__m256 rf = _mm256_rsqrt_ps(sf);
+		rf = _mm256_mul_ps(rf, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), sf), _mm256_mul_ps(rf, rf), _mm256_set1_ps(1.5f)));
+		__m256d r0 = _mm256_cvtps_pd(_mm256_castps256_ps128(rf));
+		__m256d r1 = _mm256_cvtps_pd(_mm256_extractf128_ps(rf, 1));
+		r0 = _mm256_mul_pd(r0, _mm256_fnmadd_pd(_mm256_mul_pd(vhalf, s0), _mm256_mul_pd(r0, r0), v3h));
+		r1 = _mm256_mul_pd(r1, _mm256_fnmadd_pd(_mm256_mul_pd(vhalf, s1), _mm256_mul_pd(r1, r1), v3h));
+		vs0 = _mm256_fmadd_pd(vinv, r0, vs0);
+		vs1 = _mm256_fmadd_pd(vinv, r1, vs1);
+	}
+	const __m256d vs = _mm256_add_pd(vs0, vs1);
+	double tmp[2]; _mm_storeu_pd(tmp, _mm_add_pd(_mm256_castpd256_pd128(vs), _mm256_extractf128_pd(vs, 1)));
+	double sum = tmp[0] + tmp[1];
+	for (; k < m; k++) {
+		const double t = a[k] - b[k];
+		sum += 1.0 / (dl * sqrt(dd + t * t * len2));
+	}
+	return sum;
+}
+#endif
+
 static void weight_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const charb *c = (const charb *)arg;
 	const double dl = c->delta, dd = dl * dl;
@@ -200,6 +355,12 @@ static void weight_task(size_t i0, size_t i1, void *arg, void *ws) {
 					const double *restrict a = c->src + q + hi, *restrict b = c->src + q + lo;
 					const int m = c->d[2] - (edge_lo[e][2] | edge_hi[e][2]);
 					if (c->fly) {
+#ifdef SC_AVX2
+						if (sc_avx2() && dd >= 1e-20 && dd <= 1e20) {
+							sum += weight_fly_line_avx2(a, b, m, dl, dd, len2);
+							continue;
+						}
+#endif
 						for (int k = 0; k < m; k++) {
 							const double t = a[k] - b[k];
 							sum += 1.0 / (dl * sqrt(dd + t * t * len2));
@@ -301,40 +462,61 @@ static void operator_task(size_t i0, size_t i1, void *arg, void *ws) {
 #ifdef SC_AVX2
 
 SC_AVX2_FN static inline __m256d rsqrt_pd_nr2(__m256d s, __m256d half, __m256d three_half) {
-	// 12-bit rsqrtps + 2 Newton-Raphson FMA steps: rel err < 6e-14 (vs 1e-9 Charbonnier parity limit)
-	__m256d r = _mm256_cvtps_pd(_mm_rsqrt_ps(_mm256_cvtpd_ps(s)));
-	__m256d hs = _mm256_mul_pd(half, s);
-	r = _mm256_mul_pd(r, _mm256_fnmadd_pd(hs, _mm256_mul_pd(r, r), three_half));
-	r = _mm256_mul_pd(r, _mm256_fnmadd_pd(hs, _mm256_mul_pd(r, r), three_half));
-	return r;
+	// 12-bit rsqrtps + 1 float NR step (22+ bits) + 1 double NR step (< 6e-14 rel err vs 1e-9 parity limit)
+	const __m128 sf = _mm256_cvtpd_ps(s);
+	__m128 rf = _mm_rsqrt_ps(sf);
+	rf = _mm_mul_ps(rf, _mm_fnmadd_ps(_mm_mul_ps(_mm_set1_ps(0.5f), sf), _mm_mul_ps(rf, rf), _mm_set1_ps(1.5f)));
+	__m256d r = _mm256_cvtps_pd(rf);
+	const __m256d hs = _mm256_mul_pd(half, s);
+	return _mm256_mul_pd(r, _mm256_fnmadd_pd(hs, _mm256_mul_pd(r, r), three_half));
 }
 
-// Add symmetric edge flux w * (u_a - u_b) to o_a (+flux) and o_b (-flux) for m contiguous samples.
-SC_AVX2_FN static inline void add_sym_edge_avx2(const double *ia, const double *ib, const double *ua, const double *ub,
-                                                double *oa, double *ob, int m, double lam_dl, double len2,
-                                                double dd, int fast_rsqrt, __m256d vdd, __m256d vhalf, __m256d v3h) {
+SC_AVX2_FN static inline void rsqrt8_pd_nr2(__m256d s0, __m256d s1, __m256d half, __m256d three_half, __m256d *r0_out, __m256d *r1_out) {
+	// 8-wide float rsqrtps + 1 8-wide float NR step (22+ bits), then 1 double NR step each (< 6e-14 rel err)
+	const __m256 sf = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm256_cvtpd_ps(s0)), _mm256_cvtpd_ps(s1), 1);
+	__m256 rf = _mm256_rsqrt_ps(sf);
+	rf = _mm256_mul_ps(rf, _mm256_fnmadd_ps(_mm256_mul_ps(_mm256_set1_ps(0.5f), sf), _mm256_mul_ps(rf, rf), _mm256_set1_ps(1.5f)));
+	__m256d r0 = _mm256_cvtps_pd(_mm256_castps256_ps128(rf));
+	__m256d r1 = _mm256_cvtps_pd(_mm256_extractf128_ps(rf, 1));
+	*r0_out = _mm256_mul_pd(r0, _mm256_fnmadd_pd(_mm256_mul_pd(half, s0), _mm256_mul_pd(r0, r0), three_half));
+	*r1_out = _mm256_mul_pd(r1, _mm256_fnmadd_pd(_mm256_mul_pd(half, s1), _mm256_mul_pd(r1, r1), three_half));
+}
+
+// Cold scalar fallback for extreme delta (keeps hot AVX2 functions tiny and L1i-resident).
+static __attribute__((noinline)) void add_sym_edge_scalar(const double *ia, const double *ib, const double *ua, const double *ub,
+                                                          double *oa, double *ob, int m, double lam_dl, double len2, double dd) {
+	for (int k = 0; k < m; k++) {
+		const double d = ia[k] - ib[k], f = lam_dl / sqrt(dd + d * d * len2) * (ua[k] - ub[k]);
+		if (oa) oa[k] += f;
+		if (ob) ob[k] -= f;
+	}
+}
+
+// Single symmetric edge flux w * (u_a - u_b): compact noinline AVX2 kernels to avoid L1i overflow.
+SC_AVX2_FN static __attribute__((noinline)) void add_sym_edge_both_avx2(const double *ia, const double *ib, const double *ua, const double *ub,
+                                                                        double *oa, double *ob, int m, double lam_dl, double len2, double dd) {
+	const __m256d vdd = _mm256_set1_pd(dd), vhalf = _mm256_set1_pd(0.5), v3h = _mm256_set1_pd(1.5);
 	const __m256d vlen = _mm256_set1_pd(len2), vlam = _mm256_set1_pd(lam_dl);
 	int k = 0;
-	if (fast_rsqrt) {
-		for (; k + 8 <= m; k += 8) {
-			const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k));
-			const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 4), _mm256_loadu_pd(ib + k + 4));
-			const __m256d r0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vlen, vdd), vhalf, v3h);
-			const __m256d r1 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d1, d1), vlen, vdd), vhalf, v3h);
-			const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k),     _mm256_loadu_pd(ub + k)));
-			const __m256d f1 = _mm256_mul_pd(_mm256_mul_pd(vlam, r1), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 4), _mm256_loadu_pd(ub + k + 4)));
-			_mm256_storeu_pd(oa + k,     _mm256_add_pd(_mm256_loadu_pd(oa + k),     f0));
-			_mm256_storeu_pd(oa + k + 4, _mm256_add_pd(_mm256_loadu_pd(oa + k + 4), f1));
-			_mm256_storeu_pd(ob + k,     _mm256_sub_pd(_mm256_loadu_pd(ob + k),     f0));
-			_mm256_storeu_pd(ob + k + 4, _mm256_sub_pd(_mm256_loadu_pd(ob + k + 4), f1));
-		}
-		for (; k + 4 <= m; k += 4) {
-			const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k), _mm256_loadu_pd(ib + k));
-			const __m256d r0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vlen, vdd), vhalf, v3h);
-			const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k), _mm256_loadu_pd(ub + k)));
-			_mm256_storeu_pd(oa + k, _mm256_add_pd(_mm256_loadu_pd(oa + k), f0));
-			_mm256_storeu_pd(ob + k, _mm256_sub_pd(_mm256_loadu_pd(ob + k), f0));
-		}
+	for (; k + 8 <= m; k += 8) {
+		const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k));
+		const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 4), _mm256_loadu_pd(ib + k + 4));
+		__m256d r0, r1;
+		rsqrt8_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vlen, vdd),
+		              _mm256_fmadd_pd(_mm256_mul_pd(d1, d1), vlen, vdd), vhalf, v3h, &r0, &r1);
+		const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k),     _mm256_loadu_pd(ub + k)));
+		const __m256d f1 = _mm256_mul_pd(_mm256_mul_pd(vlam, r1), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 4), _mm256_loadu_pd(ub + k + 4)));
+		_mm256_storeu_pd(oa + k,     _mm256_add_pd(_mm256_loadu_pd(oa + k),     f0));
+		_mm256_storeu_pd(oa + k + 4, _mm256_add_pd(_mm256_loadu_pd(oa + k + 4), f1));
+		_mm256_storeu_pd(ob + k,     _mm256_sub_pd(_mm256_loadu_pd(ob + k),     f0));
+		_mm256_storeu_pd(ob + k + 4, _mm256_sub_pd(_mm256_loadu_pd(ob + k + 4), f1));
+	}
+	for (; k + 4 <= m; k += 4) {
+		const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k), _mm256_loadu_pd(ib + k));
+		const __m256d r0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vlen, vdd), vhalf, v3h);
+		const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k), _mm256_loadu_pd(ub + k)));
+		_mm256_storeu_pd(oa + k, _mm256_add_pd(_mm256_loadu_pd(oa + k), f0));
+		_mm256_storeu_pd(ob + k, _mm256_sub_pd(_mm256_loadu_pd(ob + k), f0));
 	}
 	for (; k < m; k++) {
 		const double d = ia[k] - ib[k], f = lam_dl / sqrt(dd + d * d * len2) * (ua[k] - ub[k]);
@@ -343,130 +525,296 @@ SC_AVX2_FN static inline void add_sym_edge_avx2(const double *ia, const double *
 	}
 }
 
-// operator_task with weights recomputed on the fly: 10 cross-plane neighbors + 4 in-plane symmetric edges
-// computed once each (14 rsqrt/voxel instead of 18), thread-count independent since each plane i is self-contained.
+// One-sided edge flux (used at thread boundaries i0-1 -> i0 and i1-1 -> i1).
+SC_AVX2_FN static __attribute__((noinline)) void add_sym_edge_one_avx2(const double *ia, const double *ib, const double *ua, const double *ub,
+                                                                       double *o, double sgn_lam, double len2, double dd, int m) {
+	const __m256d vdd = _mm256_set1_pd(dd), vhalf = _mm256_set1_pd(0.5), v3h = _mm256_set1_pd(1.5);
+	const __m256d vlen = _mm256_set1_pd(len2), vlam = _mm256_set1_pd(sgn_lam);
+	int k = 0;
+	for (; k + 8 <= m; k += 8) {
+		const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k));
+		const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 4), _mm256_loadu_pd(ib + k + 4));
+		__m256d r0, r1;
+		rsqrt8_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vlen, vdd),
+		              _mm256_fmadd_pd(_mm256_mul_pd(d1, d1), vlen, vdd), vhalf, v3h, &r0, &r1);
+		const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k),     _mm256_loadu_pd(ub + k)));
+		const __m256d f1 = _mm256_mul_pd(_mm256_mul_pd(vlam, r1), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 4), _mm256_loadu_pd(ub + k + 4)));
+		_mm256_storeu_pd(o + k,     _mm256_add_pd(_mm256_loadu_pd(o + k),     f0));
+		_mm256_storeu_pd(o + k + 4, _mm256_add_pd(_mm256_loadu_pd(o + k + 4), f1));
+	}
+	for (; k + 4 <= m; k += 4) {
+		const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k), _mm256_loadu_pd(ib + k));
+		const __m256d r0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vlen, vdd), vhalf, v3h);
+		const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k), _mm256_loadu_pd(ub + k)));
+		_mm256_storeu_pd(o + k, _mm256_add_pd(_mm256_loadu_pd(o + k), f0));
+	}
+	for (; k < m; k++) {
+		const double d = ia[k] - ib[k];
+		o[k] += sgn_lam / sqrt(dd + d * d * len2) * (ua[k] - ub[k]);
+	}
+}
+
+SC_AVX2_FN static inline __m256d shift_right1_pd(__m256d prev, __m256d cur) {
+	const __m256d t = _mm256_permute2f128_pd(prev, cur, 0x21);
+	return _mm256_shuffle_pd(t, cur, 0x5);
+}
+
+// Fused triple edge between rows a and b: straight (a[k],b[k]), fwd (a[k],b[k+1]), bwd (a[k+1],b[k]).
+// Updates oa[k] and ob[k] in a single load/store per element with zero misaligned store-forwarding stalls
+// and low register pressure (sequential edge phases avoid YMM spills).
+SC_AVX2_FN static __attribute__((noinline)) void add_tri_edge_avx2(const double *ia, const double *ib, const double *ua, const double *ub,
+                                                                   double *oa, double *ob, int n,
+                                                                   double ls, double lf, double lb, double dd) {
+	const __m256d vdd = _mm256_set1_pd(dd), vhalf = _mm256_set1_pd(0.5), v3h = _mm256_set1_pd(1.5);
+	__m256d prev_f = _mm256_setzero_pd(), prev_b = _mm256_setzero_pd();
+	int k = 0;
+	for (; k + 8 <= n - 1; k += 8) {
+		__m256d da0, da1, db0, db1;
+		{
+			const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k));
+			const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 4), _mm256_loadu_pd(ib + k + 4));
+			__m256d r0, r1;
+			rsqrt8_pd_nr2(_mm256_fmadd_pd(d0, d0, vdd), _mm256_fmadd_pd(d1, d1, vdd), vhalf, v3h, &r0, &r1);
+			const __m256d vls = _mm256_set1_pd(ls);
+			da0 = _mm256_mul_pd(_mm256_mul_pd(vls, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k),     _mm256_loadu_pd(ub + k)));
+			da1 = _mm256_mul_pd(_mm256_mul_pd(vls, r1), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 4), _mm256_loadu_pd(ub + k + 4)));
+			db0 = da0; db1 = da1;
+		}
+		{
+			const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k + 1));
+			const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 4), _mm256_loadu_pd(ib + k + 5));
+			__m256d r0, r1;
+			rsqrt8_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vhalf, vdd),
+			              _mm256_fmadd_pd(_mm256_mul_pd(d1, d1), vhalf, vdd), vhalf, v3h, &r0, &r1);
+			const __m256d vlf = _mm256_set1_pd(lf);
+			const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlf, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k),     _mm256_loadu_pd(ub + k + 1)));
+			const __m256d f1 = _mm256_mul_pd(_mm256_mul_pd(vlf, r1), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 4), _mm256_loadu_pd(ub + k + 5)));
+			da0 = _mm256_add_pd(da0, f0);
+			da1 = _mm256_add_pd(da1, f1);
+			db0 = _mm256_add_pd(db0, shift_right1_pd(prev_f, f0));
+			db1 = _mm256_add_pd(db1, shift_right1_pd(f0, f1));
+			prev_f = f1;
+		}
+		{
+			const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 1), _mm256_loadu_pd(ib + k));
+			const __m256d d1 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 5), _mm256_loadu_pd(ib + k + 4));
+			__m256d r0, r1;
+			rsqrt8_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(d0, d0), vhalf, vdd),
+			              _mm256_fmadd_pd(_mm256_mul_pd(d1, d1), vhalf, vdd), vhalf, v3h, &r0, &r1);
+			const __m256d vlb = _mm256_set1_pd(lb);
+			const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vlb, r0), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 1), _mm256_loadu_pd(ub + k)));
+			const __m256d f1 = _mm256_mul_pd(_mm256_mul_pd(vlb, r1), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 5), _mm256_loadu_pd(ub + k + 4)));
+			da0 = _mm256_add_pd(da0, shift_right1_pd(prev_b, f0));
+			da1 = _mm256_add_pd(da1, shift_right1_pd(f0, f1));
+			db0 = _mm256_add_pd(db0, f0);
+			db1 = _mm256_add_pd(db1, f1);
+			prev_b = f1;
+		}
+		if (oa) {
+			_mm256_storeu_pd(oa + k,     _mm256_add_pd(_mm256_loadu_pd(oa + k),     da0));
+			_mm256_storeu_pd(oa + k + 4, _mm256_add_pd(_mm256_loadu_pd(oa + k + 4), da1));
+		}
+		if (ob) {
+			_mm256_storeu_pd(ob + k,     _mm256_sub_pd(_mm256_loadu_pd(ob + k),     db0));
+			_mm256_storeu_pd(ob + k + 4, _mm256_sub_pd(_mm256_loadu_pd(ob + k + 4), db1));
+		}
+	}
+	for (; k + 4 <= n - 1; k += 4) {
+		const __m256d ds0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k));
+		const __m256d rs0 = rsqrt_pd_nr2(_mm256_fmadd_pd(ds0, ds0, vdd), vhalf, v3h);
+		const __m256d fs0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(ls), rs0), _mm256_sub_pd(_mm256_loadu_pd(ua + k), _mm256_loadu_pd(ub + k)));
+		const __m256d df0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k),     _mm256_loadu_pd(ib + k + 1));
+		const __m256d rf0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(df0, df0), vhalf, vdd), vhalf, v3h);
+		const __m256d ff0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(lf), rf0), _mm256_sub_pd(_mm256_loadu_pd(ua + k), _mm256_loadu_pd(ub + k + 1)));
+		const __m256d db0 = _mm256_sub_pd(_mm256_loadu_pd(ia + k + 1), _mm256_loadu_pd(ib + k));
+		const __m256d rb0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(db0, db0), vhalf, vdd), vhalf, v3h);
+		const __m256d fb0 = _mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(lb), rb0), _mm256_sub_pd(_mm256_loadu_pd(ua + k + 1), _mm256_loadu_pd(ub + k)));
+		const __m256d da0 = _mm256_add_pd(_mm256_add_pd(fs0, ff0), shift_right1_pd(prev_b, fb0));
+		const __m256d do0 = _mm256_add_pd(_mm256_add_pd(fs0, shift_right1_pd(prev_f, ff0)), fb0);
+		prev_b = fb0; prev_f = ff0;
+		if (oa) _mm256_storeu_pd(oa + k, _mm256_add_pd(_mm256_loadu_pd(oa + k), da0));
+		if (ob) _mm256_storeu_pd(ob + k, _mm256_sub_pd(_mm256_loadu_pd(ob + k), do0));
+	}
+	double pbt[4], pft[4];
+	_mm256_storeu_pd(pbt, prev_b); _mm256_storeu_pd(pft, prev_f);
+	double pb = pbt[3], pf = pft[3];
+	for (; k < n; k++) {
+		const double ds = ia[k] - ib[k], fs = ls / sqrt(dd + ds * ds) * (ua[k] - ub[k]);
+		double ff = 0, fb = 0;
+		if (k + 1 < n) {
+			const double df = ia[k] - ib[k + 1], db = ia[k + 1] - ib[k];
+			ff = lf / sqrt(dd + df * df * 0.5) * (ua[k] - ub[k + 1]);
+			fb = lb / sqrt(dd + db * db * 0.5) * (ua[k + 1] - ub[k]);
+		}
+		if (oa) oa[k] += (fs + ff) + pb;
+		if (ob) ob[k] -= (fs + pf) + fb;
+		pb = fb; pf = ff;
+	}
+}
+
+SC_AVX2_FN static inline void add_cross_row_avx2(const charb *c, size_t p, int j, double *o_lo_r, double *o_hi_r,
+                                                 double l0, double l5, double l6, double dd, int fast_rsqrt) {
+	const int n = c->d[2];
+	const size_t s0 = c->s[0], s1 = c->s[1], q0 = p * s0 + (size_t)j * s1, q1 = q0 + s0;
+	const double *ia = c->iter + q0, *ib = c->iter + q1, *ua = c->src + q0, *ub = c->src + q1;
+	if (fast_rsqrt) {
+		add_tri_edge_avx2(ia, ib, ua, ub, o_lo_r, o_hi_r, n, l0, l5, l6, dd);
+		return;
+	}
+	add_sym_edge_scalar(ia, ib, ua, ub, o_lo_r, o_hi_r, n, l0, 1.0, dd);
+	if (n > 1) {
+		add_sym_edge_scalar(ia, ib + 1, ua, ub + 1, o_lo_r, o_hi_r ? o_hi_r + 1 : NULL, n - 1, l5, 0.5, dd);
+		add_sym_edge_scalar(ia + 1, ib, ua + 1, ub, o_lo_r ? o_lo_r + 1 : NULL, o_hi_r, n - 1, l6, 0.5, dd);
+	}
+}
+
+SC_AVX2_FN static inline void add_cross_pair_avx2(const charb *c, size_t p, int j0,
+                                                  double *o_lo_0, double *o_lo_1, double *o_hi_0, double *o_hi_1,
+                                                  double l3, double l4, double dd, int fast_rsqrt) {
+	const int n = c->d[2];
+	const size_t s0 = c->s[0], s1 = c->s[1], q0 = p * s0 + (size_t)j0 * s1, q1 = q0 + s0;
+	if (!fast_rsqrt) {
+		add_sym_edge_scalar(c->iter + q0,      c->iter + q1 + s1, c->src + q0,      c->src + q1 + s1, o_lo_0, o_hi_1, n, l3, 0.5, dd);
+		add_sym_edge_scalar(c->iter + q0 + s1, c->iter + q1,      c->src + q0 + s1, c->src + q1,      o_lo_1, o_hi_0, n, l4, 0.5, dd);
+		return;
+	}
+	if (o_lo_0 && o_hi_0) {
+		add_sym_edge_both_avx2(c->iter + q0,      c->iter + q1 + s1, c->src + q0,      c->src + q1 + s1, o_lo_0, o_hi_1, n, l3, 0.5, dd);
+		add_sym_edge_both_avx2(c->iter + q0 + s1, c->iter + q1,      c->src + q0 + s1, c->src + q1,      o_lo_1, o_hi_0, n, l4, 0.5, dd);
+	} else if (o_lo_0) {
+		add_sym_edge_one_avx2(c->iter + q0,      c->iter + q1 + s1, c->src + q0,      c->src + q1 + s1, o_lo_0,  l3, 0.5, dd, n);
+		add_sym_edge_one_avx2(c->iter + q0 + s1, c->iter + q1,      c->src + q0 + s1, c->src + q1,      o_lo_1,  l4, 0.5, dd, n);
+	} else if (o_hi_0) {
+		add_sym_edge_one_avx2(c->iter + q0,      c->iter + q1 + s1, c->src + q0,      c->src + q1 + s1, o_hi_1, -l3, 0.5, dd, n);
+		add_sym_edge_one_avx2(c->iter + q0 + s1, c->iter + q1,      c->src + q0 + s1, c->src + q1,      o_hi_0, -l4, 0.5, dd, n);
+	}
+}
+
+SC_AVX2_FN static inline void dot_row_avx2(const double *a, const double *b, int n, __m256d *acc0, __m256d *acc1, double *rem) {
+	int k = 0;
+	for (; k + 8 <= n; k += 8) {
+		*acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + k),     _mm256_loadu_pd(b + k),     *acc0);
+		*acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(a + k + 4), _mm256_loadu_pd(b + k + 4), *acc1);
+	}
+	for (; k + 4 <= n; k += 4)
+		*acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + k), _mm256_loadu_pd(b + k), *acc0);
+	for (; k < n; k++) *rem += a[k] * b[k];
+}
+
+// Row-fused operator_fly_task: compact L1i-resident kernels, zero store-forwarding stalls,
+// L1d-resident row working set, fused dot product, thread-count bit-identical.
 SC_AVX2_FN static void operator_fly_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const charb *c = (const charb *)arg;
 	const int n = c->d[2], d1 = c->d[1];
+	const size_t s0 = c->s[0], s1 = c->s[1];
 	const double dl = c->delta, dd = dl * dl;
 	const int fast_rsqrt = dd >= 1e-20 && dd <= 1e20;
 	const __m256d vdd = _mm256_set1_pd(dd), vhalf = _mm256_set1_pd(0.5), v3h = _mm256_set1_pd(1.5);
-	const double l1 = edge_lambda(c, 1) / dl, l2 = edge_lambda(c, 2) / dl;
-	const double l7 = edge_lambda(c, 7) / dl, l8 = edge_lambda(c, 8) / dl;
+	const double l0 = edge_lambda(c, 0) / dl, l1 = edge_lambda(c, 1) / dl, l2 = edge_lambda(c, 2) / dl;
+	const double l3 = edge_lambda(c, 3) / dl, l4 = edge_lambda(c, 4) / dl, l5 = edge_lambda(c, 5) / dl;
+	const double l6 = edge_lambda(c, 6) / dl, l7 = edge_lambda(c, 7) / dl, l8 = edge_lambda(c, 8) / dl;
 	const __m256d vl2 = _mm256_set1_pd(l2);
-	static const int cross_e[5] = { 0, 3, 4, 5, 6 };
-	double *fl = (double *)ws; // n + 1 doubles for e=2 line fluxes
-	for (size_t i = i0; i < i1; i++) {
-		// Pass 1: data term + 10 cross-plane neighbors (i <-> i-1, i <-> i+1)
+	double *fl = (double *)ws;         // n + 1 doubles for e=2 line fluxes
+	double *nf_in = fl + (size_t)n + 1;
+	double *nf_out = nf_in + s0;
+	if (i0 < i1 && i0 > 0) {
+		memset(nf_in, 0, s0 * sizeof(double));
 		for (int j = 0; j < d1; j++) {
-			const size_t q = i * c->s[0] + (size_t)j * c->s[1];
-			const double *u = c->src + q, *iu = c->iter + q;
-			double *restrict o = c->dst + q;
-			if (c->valid[i * (size_t)d1 + (size_t)j]) memcpy(o, u, sizeof(double) * (size_t)n);
-			else memset(o, 0, sizeof(double) * (size_t)n);
-			struct { const double *ib, *v; double lam_dl, len2; int k0, k1; } t[10];
-			int nt = 0;
-			for (int ce = 0; ce < 5; ce++) {
-				const int e = cross_e[ce];
-				for (int side = 0; side < 2; side++) {
-					const signed char *me = side ? edge_hi[e] : edge_lo[e], *nb = side ? edge_lo[e] : edge_hi[e];
-					const int ci = (int)i - me[0], cj = j - me[1];
-					if (!inside(c, e, 0, ci) || !inside(c, e, 1, cj)) continue;
-					const ptrdiff_t off = (ptrdiff_t)((size_t)(ci + nb[0]) * c->s[0] + (size_t)(cj + nb[1]) * c->s[1]) + nb[2];
-					t[nt].ib = c->iter + off;
-					t[nt].v = c->src + off;
-					t[nt].lam_dl = edge_lambda(c, e) / dl;
-					t[nt].len2 = e < 3 ? 1.0 : 0.5;
-					t[nt].k0 = me[2];
-					t[nt++].k1 = n - nb[2];
-				}
-			}
-			for (int k = 0; k < n;) {
-				if (k == 0 || k + 4 > n - 1) {
-					double ok = o[k];
-					for (int h = 0; h < nt; h++)
-						if (k >= t[h].k0 && k < t[h].k1) {
-							const double d = iu[k] - t[h].ib[k - t[h].k0], w = t[h].lam_dl / sqrt(dd + d * d * t[h].len2);
-							ok += w * (u[k] - t[h].v[k - t[h].k0]);
-						}
-					o[k] = ok;
-					k++;
-					continue;
-				}
-				if (k + 8 <= n - 1 && fast_rsqrt) {
-					__m256d x0 = _mm256_loadu_pd(o + k), x1 = _mm256_loadu_pd(o + k + 4);
-					const __m256d y0 = _mm256_loadu_pd(u + k), y1 = _mm256_loadu_pd(u + k + 4);
-					const __m256d m0 = _mm256_loadu_pd(iu + k), m1 = _mm256_loadu_pd(iu + k + 4);
-					for (int h = 0; h < nt; h++) {
-						const __m256d df0 = _mm256_sub_pd(m0, _mm256_loadu_pd(t[h].ib + (k - t[h].k0)));
-						const __m256d df1 = _mm256_sub_pd(m1, _mm256_loadu_pd(t[h].ib + (k - t[h].k0) + 4));
-						const __m256d vlen = _mm256_set1_pd(t[h].len2), vlam = _mm256_set1_pd(t[h].lam_dl);
-						const __m256d r0 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(df0, df0), vlen, vdd), vhalf, v3h);
-						const __m256d r1 = rsqrt_pd_nr2(_mm256_fmadd_pd(_mm256_mul_pd(df1, df1), vlen, vdd), vhalf, v3h);
-						x0 = _mm256_fmadd_pd(_mm256_mul_pd(vlam, r0), _mm256_sub_pd(y0, _mm256_loadu_pd(t[h].v + (k - t[h].k0))), x0);
-						x1 = _mm256_fmadd_pd(_mm256_mul_pd(vlam, r1), _mm256_sub_pd(y1, _mm256_loadu_pd(t[h].v + (k - t[h].k0) + 4)), x1);
-					}
-					_mm256_storeu_pd(o + k, x0);
-					_mm256_storeu_pd(o + k + 4, x1);
-					k += 8;
-					continue;
-				}
-				__m256d x = _mm256_loadu_pd(o + k);
-				const __m256d y = _mm256_loadu_pd(u + k), m = _mm256_loadu_pd(iu + k);
-				for (int h = 0; h < nt; h++) {
-					const __m256d d = _mm256_sub_pd(m, _mm256_loadu_pd(t[h].ib + (k - t[h].k0)));
-					const __m256d s = _mm256_fmadd_pd(_mm256_mul_pd(d, d), _mm256_set1_pd(t[h].len2), vdd);
-					const __m256d w = fast_rsqrt ? _mm256_mul_pd(_mm256_set1_pd(t[h].lam_dl), rsqrt_pd_nr2(s, vhalf, v3h))
-					                             : _mm256_div_pd(_mm256_set1_pd(t[h].lam_dl), _mm256_sqrt_pd(s));
-					x = _mm256_fmadd_pd(w, _mm256_sub_pd(y, _mm256_loadu_pd(t[h].v + (k - t[h].k0))), x);
-				}
-				_mm256_storeu_pd(o + k, x);
-				k += 4;
-			}
-			// In-plane edge e=2: (j, k) <-> (j, k+1) computed once via L1-resident flux line fl[1..n-1]
+			const size_t r = (size_t)j * s1;
+			add_cross_row_avx2(c, i0 - 1, j, NULL, nf_in + r, l0, l5, l6, dd, fast_rsqrt);
+			if (j > 0)
+				add_cross_pair_avx2(c, i0 - 1, j - 1, NULL, NULL, nf_in + r - s1, nf_in + r, l3, l4, dd, fast_rsqrt);
+		}
+	}
+	for (size_t i = i0; i < i1; i++) {
+		double *oi = c->dst + i * s0;
+		const double *ui = c->src + i * s0, *iui = c->iter + i * s0;
+		const int has_next = i + 1 < (size_t)c->d[0];
+		const int carry = has_next && (i + 1 < i1);
+		__m256d dacc0 = _mm256_setzero_pd(), dacc1 = _mm256_setzero_pd();
+		double drem = 0;
+		for (int j = 0; j < d1; j++) {
+			const size_t r = (size_t)j * s1;
+			const double *u = ui + r, *iu = iui + r;
+			double *restrict o = oi + r;
+			const int val = c->valid[i * (size_t)d1 + (size_t)j];
 			fl[0] = 0; fl[n] = 0;
 			int k = 0;
 			if (fast_rsqrt) {
+				for (; k + 8 <= n - 1; k += 8) {
+					const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(iu + k),     _mm256_loadu_pd(iu + k + 1));
+					const __m256d d1_ = _mm256_sub_pd(_mm256_loadu_pd(iu + k + 4), _mm256_loadu_pd(iu + k + 5));
+					__m256d r0, r1;
+					rsqrt8_pd_nr2(_mm256_fmadd_pd(d0, d0, vdd), _mm256_fmadd_pd(d1_, d1_, vdd), vhalf, v3h, &r0, &r1);
+					_mm256_storeu_pd(fl + k + 1, _mm256_mul_pd(_mm256_mul_pd(vl2, r0), _mm256_sub_pd(_mm256_loadu_pd(u + k),     _mm256_loadu_pd(u + k + 1))));
+					_mm256_storeu_pd(fl + k + 5, _mm256_mul_pd(_mm256_mul_pd(vl2, r1), _mm256_sub_pd(_mm256_loadu_pd(u + k + 4), _mm256_loadu_pd(u + k + 5))));
+				}
 				for (; k + 4 <= n - 1; k += 4) {
 					const __m256d d0 = _mm256_sub_pd(_mm256_loadu_pd(iu + k), _mm256_loadu_pd(iu + k + 1));
 					const __m256d r0 = rsqrt_pd_nr2(_mm256_fmadd_pd(d0, d0, vdd), vhalf, v3h);
-					const __m256d f0 = _mm256_mul_pd(_mm256_mul_pd(vl2, r0), _mm256_sub_pd(_mm256_loadu_pd(u + k), _mm256_loadu_pd(u + k + 1)));
-					_mm256_storeu_pd(fl + k + 1, f0);
+					_mm256_storeu_pd(fl + k + 1, _mm256_mul_pd(_mm256_mul_pd(vl2, r0), _mm256_sub_pd(_mm256_loadu_pd(u + k), _mm256_loadu_pd(u + k + 1))));
 				}
 			}
 			for (; k < n - 1; k++) {
 				const double d = iu[k] - iu[k + 1];
 				fl[k + 1] = l2 / sqrt(dd + d * d) * (u[k] - u[k + 1]);
 			}
-			for (k = 0; k + 4 <= n; k += 4)
-				_mm256_storeu_pd(o + k, _mm256_add_pd(_mm256_loadu_pd(o + k), _mm256_sub_pd(_mm256_loadu_pd(fl + k + 1), _mm256_loadu_pd(fl + k))));
-			for (; k < n; k++) o[k] += fl[k + 1] - fl[k];
-		}
-		// Pass 2: in-plane cross-row edges e=1, 7, 8 (j <-> j+1), computed once each in L2-resident plane i
-		for (int j = 0; j < d1 - 1; j++) {
-			const size_t q0 = i * c->s[0] + (size_t)j * c->s[1], q1 = q0 + c->s[1];
-			const double *ia = c->iter + q0, *ib = c->iter + q1, *ua = c->src + q0, *ub = c->src + q1;
-			double *oa = c->dst + q0, *ob = c->dst + q1;
-			add_sym_edge_avx2(ia, ib, ua, ub, oa, ob, n, l1, 1.0, dd, fast_rsqrt, vdd, vhalf, v3h);
-			add_sym_edge_avx2(ia, ib + 1, ua, ub + 1, oa, ob + 1, n - 1, l7, 0.5, dd, fast_rsqrt, vdd, vhalf, v3h);
-			add_sym_edge_avx2(ia + 1, ib, ua + 1, ub, oa + 1, ob, n - 1, l8, 0.5, dd, fast_rsqrt, vdd, vhalf, v3h);
+			if (i > 0) {
+				const double *nfr = nf_in + r;
+				k = 0;
+				if (val) {
+					for (; k + 4 <= n; k += 4) {
+						const __m256d base = _mm256_add_pd(_mm256_loadu_pd(u + k), _mm256_loadu_pd(nfr + k));
+						_mm256_storeu_pd(o + k, _mm256_add_pd(base, _mm256_sub_pd(_mm256_loadu_pd(fl + k + 1), _mm256_loadu_pd(fl + k))));
+					}
+					for (; k < n; k++) o[k] = (u[k] + nfr[k]) + (fl[k + 1] - fl[k]);
+				} else {
+					for (; k + 4 <= n; k += 4)
+						_mm256_storeu_pd(o + k, _mm256_add_pd(_mm256_loadu_pd(nfr + k), _mm256_sub_pd(_mm256_loadu_pd(fl + k + 1), _mm256_loadu_pd(fl + k))));
+					for (; k < n; k++) o[k] = nfr[k] + (fl[k + 1] - fl[k]);
+				}
+			} else {
+				k = 0;
+				if (val) {
+					for (; k + 4 <= n; k += 4)
+						_mm256_storeu_pd(o + k, _mm256_add_pd(_mm256_loadu_pd(u + k), _mm256_sub_pd(_mm256_loadu_pd(fl + k + 1), _mm256_loadu_pd(fl + k))));
+					for (; k < n; k++) o[k] = u[k] + (fl[k + 1] - fl[k]);
+				} else {
+					for (; k + 4 <= n; k += 4)
+						_mm256_storeu_pd(o + k, _mm256_sub_pd(_mm256_loadu_pd(fl + k + 1), _mm256_loadu_pd(fl + k)));
+					for (; k < n; k++) o[k] = fl[k + 1] - fl[k];
+				}
+			}
+			if (carry) memset(nf_out + r, 0, s1 * sizeof(double));
+			if (j > 0) {
+				const size_t r0 = r - s1;
+				const double *ia = iui + r0, *ib = iui + r, *ua = ui + r0, *ub = ui + r;
+				double *oa = oi + r0, *ob = o;
+				if (fast_rsqrt) {
+					add_tri_edge_avx2(ia, ib, ua, ub, oa, ob, n, l1, l7, l8, dd);
+				} else {
+					add_sym_edge_scalar(ia, ib, ua, ub, oa, ob, n, l1, 1.0, dd);
+					if (n > 1) {
+						add_sym_edge_scalar(ia, ib + 1, ua, ub + 1, oa, ob + 1, n - 1, l7, 0.5, dd);
+						add_sym_edge_scalar(ia + 1, ib, ua + 1, ub, oa + 1, ob, n - 1, l8, 0.5, dd);
+					}
+				}
+			}
+			if (has_next) {
+				add_cross_row_avx2(c, i, j, o, carry ? nf_out + r : NULL, l0, l5, l6, dd, fast_rsqrt);
+				if (j > 0)
+					add_cross_pair_avx2(c, i, j - 1, oi + r - s1, o, carry ? nf_out + r - s1 : NULL, carry ? nf_out + r : NULL,
+					                    l3, l4, dd, fast_rsqrt);
+			}
+			if (j > 0 && c->dots) dot_row_avx2(ui + r - s1, oi + r - s1, n, &dacc0, &dacc1, &drem);
 		}
 		if (c->dots) {
-			const double *a = c->src + i * c->s[0], *b = c->dst + i * c->s[0];
-			const size_t m = c->s[0];
-			__m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
-			size_t k = 0;
-			for (; k + 8 <= m; k += 8) {
-				acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(a + k),     _mm256_loadu_pd(b + k),     acc0);
-				acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(a + k + 4), _mm256_loadu_pd(b + k + 4), acc1);
-			}
-			__m256d acc = _mm256_add_pd(acc0, acc1);
-			for (; k + 4 <= m; k += 4) acc = _mm256_fmadd_pd(_mm256_loadu_pd(a + k), _mm256_loadu_pd(b + k), acc);
+			if (d1 > 0) dot_row_avx2(ui + (size_t)(d1 - 1) * s1, oi + (size_t)(d1 - 1) * s1, n, &dacc0, &dacc1, &drem);
+			const __m256d acc = _mm256_add_pd(dacc0, dacc1);
 			double tmp[2]; _mm_storeu_pd(tmp, _mm_add_pd(_mm256_castpd256_pd128(acc), _mm256_extractf128_pd(acc, 1)));
-			double s = tmp[0] + tmp[1];
-			for (; k < m; k++) s += a[k] * b[k];
-			c->plane[i] = s;
+			c->plane[i] = (tmp[0] + tmp[1]) + drem;
 		}
+		if (carry) { double *sw = nf_in; nf_in = nf_out; nf_out = sw; }
 	}
 }
 #endif
@@ -600,7 +948,7 @@ static int precondition(charb *c, const double *r, double *z, double *rho, sc_po
 }
 
 typedef struct { const double *a, *b; double *y, *plane; double f; size_t m; int op; } vec;
-enum { V_DOT, V_XPAY, V_DIFF2, V_COPY };
+enum { V_DOT, V_XPAY, V_AXPY, V_DIFF2, V_COPY };
 static void vec_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const vec *v = (const vec *)arg;
 	(void)ws;
@@ -612,6 +960,7 @@ static void vec_task(size_t i0, size_t i1, void *arg, void *ws) {
 			case V_DOT: s = dot_line(a, b, v->m); break;
 			case V_DIFF2: s = diff2_line(a, b, v->m); break;
 			case V_XPAY: for (size_t k = 0; k < v->m; k++) y[k] = a[k] + f * y[k]; break;
+			case V_AXPY: for (size_t k = 0; k < v->m; k++) y[k] += f * a[k]; break;
 			case V_COPY: memcpy(y, a, v->m * sizeof(double)); break;
 		}
 		if (v->plane) v->plane[i] = s;
@@ -666,6 +1015,10 @@ SC_AVX2_FN static void vec_task_avx2(size_t i0, size_t i1, void *arg, void *ws) 
 			case V_XPAY:
 				for (; k + 4 <= m; k += 4) _mm256_storeu_pd(y + k, _mm256_fmadd_pd(vf, _mm256_loadu_pd(y + k), _mm256_loadu_pd(a + k)));
 				for (; k < m; k++) y[k] = a[k] + v->f * y[k];
+				break;
+			case V_AXPY:
+				for (; k + 4 <= m; k += 4) _mm256_storeu_pd(y + k, _mm256_fmadd_pd(vf, _mm256_loadu_pd(a + k), _mm256_loadu_pd(y + k)));
+				for (; k < m; k++) y[k] += v->f * a[k];
 				break;
 			case V_COPY:
 				memcpy(y, a, m * sizeof(double));
@@ -723,21 +1076,57 @@ static void step_task(size_t i0, size_t i1, void *arg, void *ws) {
 		c->plane[i] = rr;
 	}
 }
-#ifdef SC_AVX2
-SC_AVX2_FN static void step_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
-	const step_ctx *c = (const step_ctx *)arg;
-	const double f = c->f, g = -c->f;
+// Deferred x += alpha_prev * s fused with s = z + beta * s (reads s once instead of twice).
+typedef struct { double *x, *s; const double *z; double alpha, beta; size_t m; } xs_ctx;
+static void xs_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const xs_ctx *c = (const xs_ctx *)arg;
+	const double a = c->alpha, b = c->beta;
 	const size_t m = c->m;
-	const __m256d vf = _mm256_set1_pd(f), vg = _mm256_set1_pd(g);
 	(void)ws;
 	for (size_t i = i0; i < i1; i++) {
-		double *restrict x = c->x + i * m, *restrict r = c->r + i * m;
-		const double *s = c->s + i * m, *q = c->q + i * m;
+		double *restrict x = c->x + i * m, *restrict s = c->s + i * m;
+		const double *z = c->z + i * m;
+		for (size_t k = 0; k < m; k++) { const double sk = s[k]; x[k] += a * sk; s[k] = z[k] + b * sk; }
+	}
+}
+#ifdef SC_AVX2
+SC_AVX2_FN static void xs_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const xs_ctx *c = (const xs_ctx *)arg;
+	const double a = c->alpha, b = c->beta;
+	const size_t m = c->m;
+	const __m256d va = _mm256_set1_pd(a), vb = _mm256_set1_pd(b);
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		double *restrict x = c->x + i * m, *restrict s = c->s + i * m;
+		const double *z = c->z + i * m;
+		size_t k = 0;
+		for (; k + 8 <= m; k += 8) {
+			const __m256d s0 = _mm256_loadu_pd(s + k), s1 = _mm256_loadu_pd(s + k + 4);
+			_mm256_storeu_pd(x + k,     _mm256_fmadd_pd(va, s0, _mm256_loadu_pd(x + k)));
+			_mm256_storeu_pd(x + k + 4, _mm256_fmadd_pd(va, s1, _mm256_loadu_pd(x + k + 4)));
+			_mm256_storeu_pd(s + k,     _mm256_fmadd_pd(vb, s0, _mm256_loadu_pd(z + k)));
+			_mm256_storeu_pd(s + k + 4, _mm256_fmadd_pd(vb, s1, _mm256_loadu_pd(z + k + 4)));
+		}
+		for (; k + 4 <= m; k += 4) {
+			const __m256d s0 = _mm256_loadu_pd(s + k);
+			_mm256_storeu_pd(x + k, _mm256_fmadd_pd(va, s0, _mm256_loadu_pd(x + k)));
+			_mm256_storeu_pd(s + k, _mm256_fmadd_pd(vb, s0, _mm256_loadu_pd(z + k)));
+		}
+		for (; k < m; k++) { const double sk = s[k]; x[k] += a * sk; s[k] = z[k] + b * sk; }
+	}
+}
+SC_AVX2_FN static void step_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const step_ctx *c = (const step_ctx *)arg;
+	const double g = -c->f;
+	const size_t m = c->m;
+	const __m256d vg = _mm256_set1_pd(g);
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) {
+		double *restrict r = c->r + i * m;
+		const double *q = c->q + i * m;
 		__m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
 		size_t k = 0;
 		for (; k + 8 <= m; k += 8) {
-			_mm256_storeu_pd(x + k,     _mm256_fmadd_pd(vf, _mm256_loadu_pd(s + k),     _mm256_loadu_pd(x + k)));
-			_mm256_storeu_pd(x + k + 4, _mm256_fmadd_pd(vf, _mm256_loadu_pd(s + k + 4), _mm256_loadu_pd(x + k + 4)));
 			const __m256d r0 = _mm256_fmadd_pd(vg, _mm256_loadu_pd(q + k),     _mm256_loadu_pd(r + k));
 			const __m256d r1 = _mm256_fmadd_pd(vg, _mm256_loadu_pd(q + k + 4), _mm256_loadu_pd(r + k + 4));
 			_mm256_storeu_pd(r + k, r0);
@@ -747,7 +1136,6 @@ SC_AVX2_FN static void step_task_avx2(size_t i0, size_t i1, void *arg, void *ws)
 		}
 		__m256d acc = _mm256_add_pd(acc0, acc1);
 		for (; k + 4 <= m; k += 4) {
-			_mm256_storeu_pd(x + k, _mm256_fmadd_pd(vf, _mm256_loadu_pd(s + k), _mm256_loadu_pd(x + k)));
 			const __m256d r0 = _mm256_fmadd_pd(vg, _mm256_loadu_pd(q + k), _mm256_loadu_pd(r + k));
 			_mm256_storeu_pd(r + k, r0);
 			acc = _mm256_fmadd_pd(r0, r0, acc);
@@ -756,7 +1144,7 @@ SC_AVX2_FN static void step_task_avx2(size_t i0, size_t i1, void *arg, void *ws)
 		__m128d sum2 = _mm_add_pd(lo, hi);
 		double tmp[2]; _mm_storeu_pd(tmp, sum2);
 		double rr = tmp[0] + tmp[1];
-		for (; k < m; k++) { x[k] += f * s[k]; r[k] += g * q[k]; rr += r[k] * r[k]; }
+		for (; k < m; k++) { r[k] += g * q[k]; rr += r[k] * r[k]; }
 		c->plane[i] = rr;
 	}
 }
@@ -792,7 +1180,7 @@ static int apply_operator(charb *c, const double *u, double *out, double *dot, s
 #ifdef SC_AVX2
 	if (c->fly) {
 		task = operator_fly_task;
-		scratch = ((size_t)c->d[2] + 1) * sizeof(double);
+		scratch = (2 * c->s[0] + (size_t)c->d[2] + 1) * sizeof(double);
 	}
 #endif
 	if (!sc_parallel(p, (size_t)c->d[0], task, c, scratch)) return 0;
@@ -803,7 +1191,8 @@ static int apply_operator(charb *c, const double *u, double *out, double *dot, s
 // As scipy.sparse.linalg.cg, x holding the start.
 static int solve_pcg(charb *c, const double *b, double *x, double *r, double *z, double *s, double *q, sc_pool *p) {
 	const double bb = vec_sum(c, V_DOT, b, b, p), atol = 1e-4 * sqrt(bb);
-	double rho0 = 1;
+	double rho0 = 1, pending_alpha = 0;
+	int has_pending = 0;
 	if (bb == 0) { memset(x, 0, c->nv * sizeof(double)); return 1; }
 	if (!apply_operator(c, x, r, NULL, p)) return 0;
 	vec_update(c, V_XPAY, r, -1, b, p);
@@ -812,20 +1201,37 @@ static int solve_pcg(charb *c, const double *b, double *x, double *r, double *z,
 		if (sqrt(rr) < atol) break;
 		double rho = 0;
 		if (!precondition(c, r, z, &rho, p)) return 0;
-		if (it) vec_update(c, V_XPAY, s, rho / rho0, z, p);
-		else vec_update(c, V_COPY, s, 0, z, p);
+		if (it) {
+			if (has_pending) {
+				xs_ctx xs = { x, s, z, pending_alpha, rho / rho0, c->s[0] };
+#ifdef SC_AVX2
+				if (sc_avx2()) sc_parallel(p, (size_t)c->d[0], xs_task_avx2, &xs, 0);
+				else
+#endif
+				sc_parallel(p, (size_t)c->d[0], xs_task, &xs, 0);
+				has_pending = 0;
+			} else {
+				vec_update(c, V_XPAY, s, rho / rho0, z, p);
+			}
+		} else {
+			double *tmp = s; s = z; z = tmp; // zero-copy s = z on first step
+		}
 		double sq;
 		if (!apply_operator(c, s, q, &sq, p)) return 0;
 		const double alpha = rho / sq;
 		step_ctx st = { x, r, c->plane, s, q, alpha, c->s[0] };
 #ifdef SC_AVX2
-		if (sc_avx2()) sc_parallel(p, (size_t)c->d[0], step_task_avx2, &st, 0);
-		else
+		if (sc_avx2()) {
+			sc_parallel(p, (size_t)c->d[0], step_task_avx2, &st, 0);
+			pending_alpha = alpha;
+			has_pending = 1;
+		} else
 #endif
 		sc_parallel(p, (size_t)c->d[0], step_task, &st, 0);
 		rr = sum_planes(c);
 		rho0 = rho;
 	}
+	if (has_pending) vec_update(c, V_AXPY, x, pending_alpha, s, p);
 	return 1;
 }
 
@@ -849,6 +1255,13 @@ static double morozov(charb *c, const double *b, double target, double ratio, do
 		if (g > target) lo = best; else hi = best;
 	}
 	return best;
+}
+
+typedef struct { const double *f0; const unsigned char *valid; double *b; size_t n; } rhs_ctx;
+static void rhs_task(size_t i0, size_t i1, void *arg, void *ws) {
+	const rhs_ctx *c = (const rhs_ctx *)arg;
+	(void)ws;
+	for (size_t i = i0; i < i1; i++) c->b[i] = c->valid[i / c->n] ? c->f0[i] : 0;
 }
 
 sc_status sc_charbonnier(const double *f0, const unsigned char *valid, const int d[3], double tau, sc_pool *p, double *u) {
@@ -882,7 +1295,8 @@ sc_status sc_charbonnier(const double *f0, const unsigned char *valid, const int
 			c.cs_s[a][k] = sin(w);
 		}
 	}
-	for (size_t i = 0; i < nv; i++) b[i] = valid[i / c.s[1]] ? f0[i] : 0;
+	rhs_ctx rc = { f0, valid, b, c.s[1] };
+	sc_parallel(p, nv, rhs_task, &rc, 0);
 
 	double sd[3];
 	field_noise(f0, valid, d, buf, sd, p);

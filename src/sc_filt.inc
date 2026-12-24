@@ -61,7 +61,36 @@ SC_AVX2_FN static void NAME(weigh_avx2)(REAL *restrict out, const REAL *const *a
 typedef void (*NAME(weigher))(REAL *restrict, const REAL *const *, const REAL *const *, const double *, int, int);
 typedef struct { const REAL *src; REAL *dst; const double *w; int r, n, axis, border, every, outer; size_t inner; NAME(weigher) weigh; double *umax; } NAME(gctx);
 
+#ifdef SC_AVX2
+SC_AVX2_FN static double NAME(row_max_abs_avx2)(const REAL *p, size_t n) {
+	double top = 0;
+	size_t k = 0;
+	if (sizeof(REAL) == 4) {
+		const float *pf = (const float *)p;
+		const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+		__m256 vmax = _mm256_setzero_ps();
+		for (; k + 8 <= n; k += 8) vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(pf + k), absmask));
+		const __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+		const __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+		top = (double)_mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+	} else {
+		const double *pd = (const double *)p;
+		const __m256d absmask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+		__m256d vmax = _mm256_setzero_pd();
+		for (; k + 4 <= n; k += 4) vmax = _mm256_max_pd(vmax, _mm256_and_pd(_mm256_loadu_pd(pd + k), absmask));
+		const __m128d m2 = _mm_max_pd(_mm256_castpd256_pd128(vmax), _mm256_extractf128_pd(vmax, 1));
+		double t2[2]; _mm_storeu_pd(t2, m2);
+		top = t2[0] > t2[1] ? t2[0] : t2[1];
+	}
+	for (; k < n; k++) { const double a = fabs((double)p[k]); if (a > top) top = a; }
+	return top;
+}
+#endif
+
 static inline double NAME(row_max_abs)(const REAL *p, size_t n) {
+#ifdef SC_AVX2
+	if (sc_avx2()) return NAME(row_max_abs_avx2)(p, n);
+#endif
 	double top = 0;
 	for (size_t k = 0; k < n; k++) { const double a = fabs((double)p[k]); if (a > top) top = a; }
 	return top;
@@ -88,7 +117,74 @@ static void NAME(gauss_rows)(size_t i0, size_t i1, void *arg, void *ws) {
 	}
 }
 
+// Direct padded-line AVX2 convolution (avoids a[]/b[] pointer indirection and indirect calls; bit-identical to weigh).
+#ifdef SC_AVX2
+SC_AVX2_FN static void NAME(gauss_line_avx2)(size_t i0, size_t i1, void *arg, void *ws) {
+	const NAME(gctx) *c = (const NAME(gctx) *)arg;
+	const int n = c->n, r = c->r;
+	const double *w = c->w;
+	REAL *pad = (REAL *)((const REAL **)ws + 2 * (r + 1));
+	for (size_t u = i0; u < i1; u++) {
+		if (u % (size_t)c->outer) continue;
+		const REAL *s = c->src + u * (size_t)n;
+		memcpy(pad + r, s, (size_t)n * sizeof(REAL));
+		for (int j = 1; j <= r; j++) {
+			pad[r - j] = s[border_index(-j, n, c->border)];
+			pad[r + n - 1 + j] = s[border_index(n - 1 + j, n, c->border)];
+		}
+		const REAL *p0 = pad + r;
+		REAL *restrict dst = c->dst + u * (size_t)n;
+		int k = 0;
+		if (r == 1) {
+			const double w0 = w[0], w1 = w[1];
+			for (; k + 16 <= n; k += 16)
+				for (int q = 0; q < 4; q++) {
+					const int off = k + 4 * q;
+					quad acc = NAME(get4)(p0 + off) * w0;
+					acc += (NAME(get4)(p0 + off - 1) + NAME(get4)(p0 + off + 1)) * w1;
+					NAME(put4)(dst + off, acc);
+				}
+		} else if (r == 2) {
+			const double w0 = w[0], w1 = w[1], w2 = w[2];
+			for (; k + 16 <= n; k += 16)
+				for (int q = 0; q < 4; q++) {
+					const int off = k + 4 * q;
+					quad acc = NAME(get4)(p0 + off) * w0;
+					acc += (NAME(get4)(p0 + off - 2) + NAME(get4)(p0 + off + 2)) * w2;
+					acc += (NAME(get4)(p0 + off - 1) + NAME(get4)(p0 + off + 1)) * w1;
+					NAME(put4)(dst + off, acc);
+				}
+		} else {
+			for (; k + 16 <= n; k += 16) {
+				quad acc[4];
+				for (int q = 0; q < 4; q++) acc[q] = NAME(get4)(p0 + k + 4 * q) * w[0];
+				for (int j = r; j > 0; j--) {
+					const REAL *x = p0 + k - j, *y = p0 + k + j;
+					const double wj = w[j];
+					for (int q = 0; q < 4; q++) acc[q] += (NAME(get4)(x + 4 * q) + NAME(get4)(y + 4 * q)) * wj;
+				}
+				for (int q = 0; q < 4; q++) NAME(put4)(dst + k + 4 * q, acc[q]);
+			}
+		}
+		for (; k + 4 <= n; k += 4) {
+			quad acc = NAME(get4)(p0 + k) * w[0];
+			for (int j = r; j > 0; j--) acc += (NAME(get4)(p0 + k - j) + NAME(get4)(p0 + k + j)) * w[j];
+			NAME(put4)(dst + k, acc);
+		}
+		for (; k < n; k++) {
+			double acc = w[0] * (double)p0[k];
+			for (int j = r; j > 0; j--) acc += w[j] * ((double)p0[k - j] + (double)p0[k + j]);
+			dst[k] = (REAL)acc;
+		}
+		if (c->umax) c->umax[u] = NAME(row_max_abs_avx2)(dst, (size_t)n);
+	}
+}
+#endif
+
 static void NAME(gauss_line)(size_t i0, size_t i1, void *arg, void *ws) {
+#ifdef SC_AVX2
+	if (sc_avx2()) { NAME(gauss_line_avx2)(i0, i1, arg, ws); return; }
+#endif
 	const NAME(gctx) *c = (const NAME(gctx) *)arg;
 	const int n = c->n, r = c->r;
 	const REAL **a = (const REAL **)ws, **b = a + r + 1;

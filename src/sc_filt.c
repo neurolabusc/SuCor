@@ -175,11 +175,16 @@ int sc_half_f(const float *v, const int d[3], float *out) {
 		}
 	}
 	tctx_f c = { v, out, d, o, t };
+	double rbuf[512];
+	const int r_stack = d[2] <= 512;
+	double *rws = ok ? (r_stack ? rbuf : SC_NEW(double, (size_t)d[2])) : NULL;
+	if (!rws) ok = 0;
 #ifdef SC_AVX2
-	if (ok) ok = sc_parallel(NULL, (size_t)o[0], sc_avx2() ? tri_planes_avx2_f : tri_planes_f, &c, (size_t)d[2] * sizeof(double));
+	if (ok) sc_parallel_buf(NULL, (size_t)o[0], sc_avx2() ? tri_planes_avx2_f : tri_planes_f, &c, rws, (size_t)d[2] * sizeof(double));
 #else
-	if (ok) ok = sc_parallel(NULL, (size_t)o[0], tri_planes_f, &c, (size_t)d[2] * sizeof(double));
+	if (ok) sc_parallel_buf(NULL, (size_t)o[0], tri_planes_f, &c, rws, (size_t)d[2] * sizeof(double));
 #endif
+	if (rws && !r_stack) free(rws);
 	if (!use_stack) tables_free(t);
 	return ok;
 }
@@ -428,38 +433,119 @@ static double sc_select(double *x, size_t n, size_t k) {
 }
 
 // Splits x into blocks of samples below, inside and above the bracket [lo, hi].
+// mode: 0 = raw x[i], 1 = fabs(x[i] - center), 2 = (double)fabsf((float)x[i] - (float)center).
 #define SPLIT 65536
-typedef struct { const double *x; size_t n; double lo, hi; size_t *less, *at; double *mid; } split;
+typedef struct { const double *x; size_t n; double lo, hi, center; int mode; size_t *less, *at; double *mid; } split;
+static inline double split_val(double x, double center, int mode) {
+	if (mode == 0) return x;
+	if (mode == 1) return fabs(x - center);
+	return (double)fabsf((float)x - (float)center);
+}
 static void split_count(size_t i0, size_t i1, void *arg, void *ws) {
 	const split *s = (const split *)arg;
+	const double lo = s->lo, hi = s->hi, center = s->center;
+	const int mode = s->mode;
 	(void)ws;
 	for (size_t b = i0; b < i1; b++) {
 		const size_t end = (b + 1) * SPLIT < s->n ? (b + 1) * SPLIT : s->n;
 		size_t less = 0, upto = 0;
-		for (size_t i = b * SPLIT; i < end; i++) { less += s->x[i] < s->lo; upto += !(s->x[i] > s->hi); }
+		for (size_t i = b * SPLIT; i < end; i++) {
+			const double v = split_val(s->x[i], center, mode);
+			less += v < lo;
+			upto += !(v > hi);
+		}
 		s->less[b] = less;
 		s->at[b + 1] = upto - less;
 	}
 }
 static void split_take(size_t i0, size_t i1, void *arg, void *ws) {
 	const split *s = (const split *)arg;
+	const double lo = s->lo, hi = s->hi, center = s->center;
+	const int mode = s->mode;
 	(void)ws;
 	for (size_t b = i0; b < i1; b++) {
 		const size_t end = (b + 1) * SPLIT < s->n ? (b + 1) * SPLIT : s->n;
 		double *m = s->mid + s->at[b];
-		for (size_t i = b * SPLIT; i < end; i++) if (!(s->x[i] < s->lo || s->x[i] > s->hi)) *m++ = s->x[i];
+		for (size_t i = b * SPLIT; i < end; i++) {
+			const double v = split_val(s->x[i], center, mode);
+			if (!(v < lo || v > hi)) *m++ = v;
+		}
 	}
 }
+#ifdef SC_AVX2
+SC_AVX2_FN static inline __m256d split_vec_avx2(const double *p, __m256d vcenter, __m256d absmask, __m128 vfcenter, __m128 vfabsmask, int mode) {
+	const __m256d v = _mm256_loadu_pd(p);
+	if (mode == 0) return v;
+	if (mode == 1) return _mm256_and_pd(_mm256_sub_pd(v, vcenter), absmask);
+	const __m128 vf = _mm_and_ps(_mm_sub_ps(_mm256_cvtpd_ps(v), vfcenter), vfabsmask);
+	return _mm256_cvtps_pd(vf);
+}
+SC_AVX2_FN static void split_count_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const split *s = (const split *)arg;
+	const double lo = s->lo, hi = s->hi, center = s->center;
+	const int mode = s->mode;
+	const __m256d vlo = _mm256_set1_pd(lo), vhi = _mm256_set1_pd(hi), vcenter = _mm256_set1_pd(center);
+	const __m256d absmask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+	const __m128 vfcenter = _mm_set1_ps((float)center), vfabsmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t start = b * SPLIT, end = (b + 1) * SPLIT < s->n ? (b + 1) * SPLIT : s->n;
+		size_t less = 0, upto = 0, i = start;
+		for (; i + 4 <= end; i += 4) {
+			const __m256d v = split_vec_avx2(s->x + i, vcenter, absmask, vfcenter, vfabsmask, mode);
+			less += (size_t)__builtin_popcount((unsigned)_mm256_movemask_pd(_mm256_cmp_pd(v, vlo, _CMP_LT_OQ)));
+			upto += (size_t)__builtin_popcount((unsigned)_mm256_movemask_pd(_mm256_cmp_pd(v, vhi, _CMP_NGT_UQ)));
+		}
+		for (; i < end; i++) {
+			const double v = split_val(s->x[i], center, mode);
+			less += v < lo;
+			upto += !(v > hi);
+		}
+		s->less[b] = less;
+		s->at[b + 1] = upto - less;
+	}
+}
+SC_AVX2_FN static void split_take_avx2(size_t i0, size_t i1, void *arg, void *ws) {
+	const split *s = (const split *)arg;
+	const double lo = s->lo, hi = s->hi, center = s->center;
+	const int mode = s->mode;
+	const __m256d vlo = _mm256_set1_pd(lo), vhi = _mm256_set1_pd(hi), vcenter = _mm256_set1_pd(center);
+	const __m256d absmask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
+	const __m128 vfcenter = _mm_set1_ps((float)center), vfabsmask = _mm_castsi128_ps(_mm_set1_epi32(0x7fffffff));
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t start = b * SPLIT, end = (b + 1) * SPLIT < s->n ? (b + 1) * SPLIT : s->n;
+		double *m = s->mid + s->at[b];
+		size_t i = start;
+		for (; i + 4 <= end; i += 4) {
+			const __m256d v = split_vec_avx2(s->x + i, vcenter, absmask, vfcenter, vfabsmask, mode);
+			const __m256d ok = _mm256_and_pd(_mm256_cmp_pd(v, vlo, _CMP_NLT_UQ), _mm256_cmp_pd(v, vhi, _CMP_NGT_UQ));
+			const int mask = _mm256_movemask_pd(ok);
+			if (!mask) continue;
+			if (mask == 0xF) { _mm256_storeu_pd(m, v); m += 4; continue; }
+			double t[4]; _mm256_storeu_pd(t, v);
+			if (mask & 1) *m++ = t[0];
+			if (mask & 2) *m++ = t[1];
+			if (mask & 4) *m++ = t[2];
+			if (mask & 8) *m++ = t[3];
+		}
+		for (; i < end; i++) {
+			const double v = split_val(s->x[i], center, mode);
+			if (!(v < lo || v > hi)) *m++ = v;
+		}
+	}
+}
+#endif
 
 // Exact order statistic(s) without modifying x for large arrays: samples a
 // tight bracket so that few elements enter quickselect. Falls back to
 // in-place sc_select if the bracket misses or has too many ties.
-static int sc_select_bracket(const double *x, size_t n, size_t k, int neighbor, double *out_a, double *out_b, sc_pool *p) {
+static int sc_select_bracket_ex(const double *x, size_t n, size_t k, int neighbor, double center, int mode, double *out_a, double *out_b, sc_pool *p) {
 	enum { NS = 8192, SIDE = 136 }; // 3 standard deviations of the rank among the samples
 	if (n < 8 * NS) return 0;
 	double *samp = SC_NEW(double, NS); // too large for the stack of a WASM thread
 	if (!samp) return 0;
-	for (int i = 0; i < NS; i++) samp[i] = x[(uint64_t)i * (n - 1) / (NS - 1)]; // size_t has 32 bits in WASM
+	for (int i = 0; i < NS; i++) samp[i] = split_val(x[(uint64_t)i * (n - 1) / (NS - 1)], center, mode); // size_t has 32 bits in WASM
 	const int pos = (int)((double)k * (NS - 1.0) / (double)(n - 1));
 	const double lo_piv = sc_select(samp, NS, (size_t)(pos > SIDE ? pos - SIDE : 0));
 	const double hi_piv = sc_select(samp, NS, (size_t)(pos + SIDE < NS - 1 ? pos + SIDE : NS - 1));
@@ -468,15 +554,23 @@ static int sc_select_bracket(const double *x, size_t n, size_t k, int neighbor, 
 	const size_t cap = n / 3 + 64, nb = (n + SPLIT - 1) / SPLIT;
 	size_t *counts = SC_NEW(size_t, 2 * nb + 1);
 	if (!counts) return 0;
-	split s = { x, n, lo_piv, hi_piv, counts, counts + nb, NULL };
+	split s = { x, n, lo_piv, hi_piv, center, mode, counts, counts + nb, NULL };
+#ifdef SC_AVX2
+	sc_parallel(p, nb, sc_avx2() ? split_count_avx2 : split_count, &s, 0);
+#else
 	sc_parallel(p, nb, split_count, &s, 0);
+#endif
 	size_t n_less = 0;
 	s.at[0] = 0;
 	for (size_t b = 0; b < nb; b++) { n_less += s.less[b]; s.at[b + 1] += s.at[b]; }
 	const size_t n_mid = s.at[nb], mk = k - n_less;
 	// the neighbor must be inside as well
 	if (n_mid <= cap && k >= n_less + (neighbor < 0) && k + (neighbor > 0) < n_less + n_mid) s.mid = SC_NEW(double, n_mid);
+#ifdef SC_AVX2
+	if (s.mid) sc_parallel(p, nb, sc_avx2() ? split_take_avx2 : split_take, &s, 0);
+#else
 	if (s.mid) sc_parallel(p, nb, split_take, &s, 0);
+#endif
 	free(counts);
 	if (!s.mid) return 0;
 	double *mid = s.mid;
@@ -490,6 +584,9 @@ static int sc_select_bracket(const double *x, size_t n, size_t k, int neighbor, 
 	}
 	free(mid);
 	return 1;
+}
+static int sc_select_bracket(const double *x, size_t n, size_t k, int neighbor, double *out_a, double *out_b, sc_pool *p) {
+	return sc_select_bracket_ex(x, n, k, neighbor, 0.0, 0, out_a, out_b, p);
 }
 
 static double sc_median(double *x, size_t n, sc_pool *p) {
@@ -521,18 +618,43 @@ static void deviation_task_f(size_t i0, size_t i1, void *arg, void *ws) {
 }
 
 double sc_mad_sd_f(double *x, size_t n, sc_pool *p) {
-	deviation d = { x, sc_median(x, n, p), n };
+	const double m = sc_median(x, n, p);
+	double hi, lo;
+	if (sc_select_bracket_ex(x, n, n / 2, n % 2 ? 0 : -1, m, 2, &hi, &lo, p))
+		return (float)(n % 2 ? hi : 0.5 * (lo + hi)) / 0.6744897501960817f;
+	deviation d = { x, m, n };
 	sc_parallel(p, (n + SPLIT - 1) / SPLIT, deviation_task_f, &d, 0);
 	return (float)sc_median(x, n, p) / 0.6744897501960817f;
 }
 
 double sc_mad_sd(double *x, size_t n, sc_pool *p) {
-	deviation d = { x, sc_median(x, n, p), n };
+	const double m = sc_median(x, n, p);
+	double hi, lo;
+	if (sc_select_bracket_ex(x, n, n / 2, n % 2 ? 0 : -1, m, 1, &hi, &lo, p))
+		return (n % 2 ? hi : 0.5 * (lo + hi)) / 0.6744897501960817;
+	deviation d = { x, m, n };
 	sc_parallel(p, (n + SPLIT - 1) / SPLIT, deviation_task, &d, 0);
 	return sc_median(x, n, p) / 0.6744897501960817;
 }
 
 // numpy's default, interpolating as numpy does: the result is compared for ties.
+double sc_percentile_of(const double *x, size_t n, double q, sc_pool *p) {
+	const double h = (double)(n - 1) * (q / 100.0);
+	const size_t k = (size_t)h;
+	const double t = h - (double)k;
+	double a, b;
+	if (sc_select_bracket(x, n, k, k + 1 < n ? 1 : 0, &a, &b, p)) {
+		if (k + 1 >= n) return a;
+		return t >= 0.5 ? b - (b - a) * (1 - t) : a + (b - a) * t;
+	}
+	double *y = SC_NEW(double, n);
+	if (!y) return NAN;
+	memcpy(y, x, n * sizeof(double));
+	const double v = sc_percentile(y, n, q);
+	free(y);
+	return v;
+}
+
 double sc_percentile(double *x, size_t n, double q) {
 	const double h = (double)(n - 1) * (q / 100.0);
 	const size_t k = (size_t)h;

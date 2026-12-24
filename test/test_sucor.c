@@ -84,7 +84,29 @@ static void boundary_tests(void) {
 	fg[128] = 0x1p-20f;
 	sc_joint_resample(&g, raw, fg, I, coef, NULL, out);
 	check("small PE displacement at voxel 128", fabs(out[128] - fg[128]), 0);
-	check("reject overflowing GP matrix before allocation", sc_gp_weights(NULL, NULL, NULL, 65536, NULL, NULL), 0);
+	check("reject overflowing GP matrix before allocation", sc_gp_weights(NULL, NULL, NULL, 65536, NULL, NULL, NULL), 0);
+}
+
+// Match the serial b0 accumulation used by WASM, including float32 rounding.
+static void mean_b0_test(sc_pool *pool) {
+	enum { N = 11 * 9 * 5 };
+	const int shape[3] = { 11, 9, 5 }, vols[3] = { 0, 2, 3 };
+	float data[4 * N];
+	for (int i = 0; i < 4 * N; i++) data[i] = (float)(i % 71) / 13;
+	for (int pe = 0; pe < 3; pe++) {
+		sc_geom g;
+		sc_geom_init(&g, shape, vox, pe);
+		for (int scaled = 0; scaled <= 1; scaled++) {
+			const sc_series s = { data, 16, scaled ? 0.7 : 1, scaled ? -1.3 : 0, 4 };
+			double tmp[N], expected[N] = { 0 }, got[N];
+			for (int i = 0; i < 3; i++) {
+				sc_load(&s, vols[i], &g, tmp);
+				sc_add_b0(&s, N, tmp, expected, i == 2 ? 3 : 0);
+			}
+			check(scaled ? "scaled parallel b0 mean" : "float32 parallel b0 mean",
+			      sc_mean_b0(&s, &g, vols, 3, pool, got) != SC_OK || memcmp(expected, got, sizeof(got)), 0);
+		}
+	}
 }
 
 static void suite(void) {
@@ -92,6 +114,7 @@ static void suite(void) {
 	boundary_tests();
 	sc_geom g;
 	sc_pool *one = sc_pool_create(1), *four = sc_pool_create(4);
+	mean_b0_test(four);
 	uint64_t seed = 1;
 	sc_geom_init(&g, dim, vox, 1);
 	const size_t nv = g.nv;
@@ -280,6 +303,12 @@ static void suite(void) {
 			raw[(size_t)v * nv + (size_t)p0 * g.fs[0] + (size_t)p1 * g.fs[1] + (size_t)k * g.fs[2]] =
 				(float)((double)moved[((size_t)p0 * (size_t)g.d[1] + (size_t)p1) * (size_t)g.d[2] + (size_t)k] + 2 * noise(&seed));
 	}
+	// Both scaling parameters are finite, but converting the scaled voxel to float overflows.
+	int16_t *integers = calloc(2 * nv, sizeof(*integers));
+	integers[0] = INT16_MAX;
+	const sc_series overflow = { integers, 4, 1e35, 0, 2 };
+	check("reject scaled integer overflow", sc_eddy_series(&g, &overflow, bvals, bvecs, NULL, A, NULL, 1, four, o1, NULL, NULL) != SC_ERR_DATA, 0);
+	free(integers);
 	const sc_series in = { raw, 16, 1, 0, NT };
 	memcpy(keep, bvecs, sizeof(keep));
 	check("series, status", sc_eddy_series(&g, &in, bvals, bvecs, NULL, A, NULL, 3, one, o1, aff, NULL), 0);
@@ -337,6 +366,18 @@ static void widths(void) {
 	check("Gaussian, double: AVX2 differs from SSE2", memcmp(v, v + nv, nv * sizeof(double)) != 0, 0);
 	check("Gaussian, float: AVX2 differs from SSE2", memcmp(f, f + nv, nv * sizeof(float)) != 0, 0);
 	check("FFT: AVX2 differs from SSE2", memcmp(re, re + nb, nb * sizeof(double)) != 0 || memcmp(im, im + nb, nb * sizeof(double)) != 0, 0);
+	// Odd dimensions exercise incomplete vectors and clamped interpolation edges.
+	int half[3], coarse[3];
+	sc_half_dims(d, half);
+	sc_block_dims(d, 2, coarse);
+	const size_t nh = (size_t)half[0] * half[1] * half[2];
+	for (int level = 0; level <= 1; level++) {
+		sc_simd(level);
+		check("half-grid resampling completed", !sc_half_f(f, d, ft + level * nh), 0);
+		check("coarse-grid resampling completed", !sc_upsample_d(x, coarse, 2, v + level * nv, d, NULL), 0);
+	}
+	check("half-grid samples across widths", memcmp(ft, ft + nh, nh * sizeof(float)) != 0, 0);
+	check("coarse-grid samples across widths", memcmp(v, v + nv, nv * sizeof(double)) != 0, 0);
 	double dot[2], *filtered = SC_NEW(double, 2 * nv);
 	for (int level = 0; level <= 1; level++) {
 		sc_simd(level);
