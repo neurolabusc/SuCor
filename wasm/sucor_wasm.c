@@ -35,13 +35,13 @@ API void sw_free(session *s) {
 	free(s);
 }
 
-// Adds weight x volume to the image of a side: 0 PE+, 1 PE-.
-API int sw_add(session *s, int side, const void *data, int type, double slope, double inter, int nt, int vol, double weight) {
+// Pass the b0 count with the last volume of each side.
+API int sw_add(session *s, int side, const void *data, int type, double slope, double inter, int nt, int vol, int count) {
 	const sc_series in = { data, type, slope, inter, nt };
 	double *v = SC_NEW(double, s->g.nv);
 	if (!v) return SC_ERR_MEM;
 	sc_load(&in, vol, &s->g, v);
-	for (size_t i = 0; i < s->g.nv; i++) s->pair[side][i] += weight * v[i];
+	sc_add_b0(&in, s->g.nv, v, s->pair[side], count);
 	free(v);
 	return SC_OK;
 }

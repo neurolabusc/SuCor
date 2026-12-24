@@ -38,17 +38,21 @@ static inline v4f v4_pairs(const float *p, const float *q) { // p[0], p[1], q[0]
 	return v;
 #endif
 }
-static inline v4f v4_fma(v4f a, v4f b, v4f c) { // a + b c, fused where that is free
+// a + b c, fused on ARM, including double-precision Gaussian sums.
 #if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
-	return (v4f)vfmaq_f32((float32x4_t)a, (float32x4_t)b, (float32x4_t)c);
+static inline double sc_madd(double a, double b, double c) { return __builtin_fma(b, c, a); }
+#define v4_fma(a, ...) _Generic((a), v4f: vfmaq_f32, float64x2_t: vfmaq_n_f64, double: sc_madd)((a), __VA_ARGS__)
 #else
-	return a + b * c;
+#define v4_fma(a, b, ...) ((a) + (b) * (__VA_ARGS__))
 #endif
-}
 static inline v4f v4_lerp(v4f a, v4f b, v4f t) { return v4_fma(a, b - a, t); }
 static inline v4f v4_and(v4i m, v4f v) { return (v4f)(m & (v4i)v); }
 static inline v4f v4_pick(v4i m, v4f a, v4f b) { return (v4f)((m & (v4i)a) | (~m & (v4i)b)); }
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+static inline v4f v4_clamp(v4f x, v4f lo, v4f hi) { return vminnmq_f32(vmaxnmq_f32(x, lo), hi); } // NaN: lo, as below
+#else
 static inline v4f v4_clamp(v4f x, v4f lo, v4f hi) { x = v4_pick(x > lo, x, lo); return v4_pick(x < hi, x, hi); }
+#endif
 static inline v4f v4_abs(v4f v) { return (v4f)((v4i)v & 0x7fffffff); }
 static inline v4f v4_float(v4i v) { return __builtin_convertvector(v, v4f); }
 static inline v4i v4_floor(v4f v) { // small values

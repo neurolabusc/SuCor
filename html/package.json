@@ -1,0 +1,23 @@
+{
+  "name": "sucor-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "samples": "test -d ../benchmark/data/quick || ../test/fetch.sh quick",
+    "dev": "bun run samples && vite",
+    "build": "bun run samples && vite build",
+    "preview": "vite preview",
+    "test": "bun run samples && bun test"
+  },
+  "dependencies": {
+    "@niivue/dcm2niix": "1.4.20261029",
+    "@niivue/niivue": "1.0.0-rc.313",
+    "@dipy/sucor": "0.2.0-rc.0",
+    "@tabler/icons": "^3.61.0",
+    "fflate": "^0.8.2",
+    "nifti-reader-js": "0.8.1"
+  },
+  "devDependencies": {
+    "vite": "^7.1.0"
+  }
+}

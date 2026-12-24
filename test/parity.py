@@ -56,6 +56,21 @@ def numerics(p):
     out = np.empty(tuple(h), np.float32)
     assert L.sc_half_f(ptr(x), c.ivec(d), ptr(out)) and out.shape == want.shape
     check("zoom by 0.5", out, want, 2e-7)
+    # The fluid pyramid rounds in image order, even when j is stored last.
+    x = np.asfortranarray(x[:5, :6, :7])
+    g = c.geom(x.shape, (1, 1, 1), 1)
+    small = s._block_mean(x, 2)
+    coarse = np.empty_like(c.last(small, 1, np.float32))
+    fine = c.last(x, 1, np.float32)
+    L.sc_block_mean_f(ptr(fine), C.byref(g), 2, 1, ptr(coarse), p)
+    check("float32 block means", c.first(coarse, 1), small, 0)
+    L.sc_upsample_f(ptr(coarse), c.ivec(coarse.shape), 2, ptr(fine), C.byref(g), p)
+    check("float32 field interpolation", c.first(fine, 1), s._upsample(small, x.shape, 2), 0)
+    # A C-order image with PE=i gives strided lines, even after reshaping.
+    a, b = (np.asfortranarray(np.abs(x)) for x in v[:2, :2, :8])
+    got, valid = np.empty(a.shape), np.empty(len(a), np.uint8)
+    c.ok(L.sc_column_ot(*a.shape, ptr(a.copy()), ptr(b.copy()), 0, p, ptr(got), ptr(valid)))
+    check("strided PE line masses", got, s._column_ot(a, b)[0], 0)
     m = (r.random((12, 13, 14)) > 0.02).astype(np.uint8)
     want = ndi.binary_erosion(m, iterations=2)
     L.sc_erode(ptr(m), c.ivec(m.shape), 2)
@@ -85,7 +100,7 @@ def stages(name, p):
     # Stage 2
     f0, _, valid = s._column_ot(al.reshape(N, n), bl.reshape(N, n))
     got, v = np.empty((N, n)), np.empty(N, np.uint8)
-    c.ok(L.sc_column_ot(N, n, ptr(al), ptr(bl), p, ptr(got), ptr(v)))
+    c.ok(L.sc_column_ot(N, n, ptr(al), ptr(bl), 2, p, ptr(got), ptr(v)))
     check("Stage 2 valid lines", v, valid, 0)
     check("Stage 2 field", got, f0, 1e-9)
     # Stage 3
@@ -132,7 +147,7 @@ def stages(name, p):
     o, q, rms = c.Opts(), np.empty(al.shape), C.c_double()
     L.sc_opts_default(C.byref(o))
     o.refine = 0
-    c.ok(L.sc_gain(C.byref(g), ptr(c.last(a, pe)), ptr(c.last(b, pe)), C.byref(o), p, ptr(q), C.byref(rms)))
+    c.ok(L.sc_gain(C.byref(g), ptr(c.last(a, pe)), ptr(c.last(b, pe)), C.byref(o), p, ptr(q), C.byref(rms), 2))
     check("Stage 1 log gain map (no refinement)", c.first(q, pe), lg, 1e-9)
     check("Stage 1 rms log gain (no refinement)", rms.value, d["rms_log_gain"], 1e-9)
     # Stage 5

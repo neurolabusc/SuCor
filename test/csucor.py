@@ -32,7 +32,7 @@ class Level(C.Structure):
 
 class FluidOpts(C.Structure):
     _fields_ = [("lv", C.POINTER(Level)), ("nlv", I), ("pe_sigma_min", D), ("momentum", D), ("patience", I),
-                ("max_scale", I), ("project", I), ("center", P), ("gpu", I)]
+                ("max_scale", I), ("project", I), ("center", P), ("gpu", I), ("nifti_inputs", I)]
 
 
 class EddyInfo(C.Structure):
@@ -108,7 +108,9 @@ def fluid(a, b, f, vox, pe, p, sched, center=None, pe_min=1.0, mom=0.95, patienc
     g, x = geom(a.shape, vox, pe), last(f, pe)
     A, nit = dvec([0] * 16), ivec([0] * 4)
     ce = None if center is None else dvec(center)
-    o = FluidOpts((Level * len(sched))(*[Level(*x) for x in sched]), len(sched), pe_min, mom, patience, scale, project, C.cast(ce, P) if ce else None, gpu)
+    levels = (Level * len(sched))(*[Level(*x) for x in sched])
+    nifti = int(a.flags.f_contiguous) + int(b.flags.f_contiguous)
+    o = FluidOpts(levels, len(sched), pe_min, mom, patience, scale, project, C.cast(ce, P) if ce else None, gpu, nifti)
     ok(L.sc_fluid(C.byref(g), ptr(last(a, pe)), ptr(last(b, pe)), ptr(x), C.byref(o), p, A, nit))
     return first(x, pe), np.array(A).reshape(4, 4), list(nit)
 

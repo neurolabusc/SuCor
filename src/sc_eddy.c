@@ -500,6 +500,56 @@ SC_AVX2_FN static float build_mov_grad_avx2(const float *ms, const float *fs, co
 	for (int q = 0; q < 8; q++) top = tt[q] > top ? tt[q] : top;
 	return top;
 }
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+static float build_mov_grad_neon(const float *ms, const float *fs, const int d[3], const size_t st[3], int step, float *restrict mov) {
+	float top = -INFINITY;
+	const int n2 = d[2];
+	const float32x4_t vhalf = vdupq_n_f32(0.5f);
+	float32x4_t vtop = vdupq_n_f32(-INFINITY);
+	for (int i = 0; i < d[0]; i++)
+		for (int j = 0; j < d[1]; j++) {
+			const size_t at = (size_t)i * st[0] + (size_t)j * st[1];
+			const float *v = ms + at, *f = fs + at;
+			const size_t u0 = i < d[0] - 1 ? st[0] : 0, n0 = i ? st[0] : 0, u1 = j < d[1] - 1 ? st[1] : 0, n1 = j ? st[1] : 0;
+			const float h0 = u0 && n0 ? 0.5f : 1, h1 = u1 && n1 ? 0.5f : 1;
+			const float *vp0 = v + u0, *vn0 = v - n0, *vp1 = v + u1, *vn1 = v - n1;
+			float *restrict o = mov + 4 * at;
+			if (n2 > 0) {
+				o[0] = v[0];
+				o[1] = (vp0[0] - vn0[0]) * h0;
+				o[2] = (vp1[0] - vn1[0]) * h1;
+				o[3] = n2 > 1 ? v[1] - v[0] : 0.0f;
+			}
+			const float32x4_t vh0 = vdupq_n_f32(h0), vh1 = vdupq_n_f32(h1);
+			int k = 1;
+			for (; k + 4 <= n2 - 1; k += 4) {
+				float32x4x4_t q;
+				q.val[0] = vld1q_f32(v + k);
+				q.val[1] = vmulq_f32(vsubq_f32(vld1q_f32(vp0 + k), vld1q_f32(vn0 + k)), vh0);
+				q.val[2] = vmulq_f32(vsubq_f32(vld1q_f32(vp1 + k), vld1q_f32(vn1 + k)), vh1);
+				q.val[3] = vmulq_f32(vsubq_f32(vld1q_f32(v + k + 1), vld1q_f32(v + k - 1)), vhalf);
+				vst4q_f32(o + 4 * k, q);
+			}
+			for (; k < n2; k++) {
+				const int up = k < n2 - 1, dn = k > 0;
+				o[4 * k] = v[k];
+				o[4 * k + 1] = (vp0[k] - vn0[k]) * h0;
+				o[4 * k + 2] = (vp1[k] - vn1[k]) * h1;
+				o[4 * k + 3] = (v[k + up] - v[k - dn]) * (up && dn ? 0.5f : 1);
+			}
+			if (i % step == 0 && j % step == 0) {
+				if (step == 1) {
+					int q = 0;
+					for (; q + 4 <= n2; q += 4) vtop = vmaxq_f32(vtop, vld1q_f32(f + q));
+					for (; q < n2; q++) top = f[q] > top ? f[q] : top;
+				} else {
+					for (int q = 0; q < n2; q += step) top = f[q] > top ? f[q] : top;
+				}
+			}
+		}
+	const float m = vmaxvq_f32(vtop);
+	return m > top ? m : top;
+}
 #endif
 
 static void identity(double A[16]) { for (int i = 0; i < 16; i++) A[i] = i % 5 == 0; }
@@ -530,8 +580,8 @@ static int fit_motion_ws(const sc_geom *g, const float *moving, const float *fix
 		const int step = levels[l].step;
 		const float *ms = moving, *fs = fixed;
 		if (levels[l].sigma > 0) {
-			if (!sc_gauss_into_f(moving, m, tmp, d, sig, g->pos, SC_REFLECT, NULL) ||
-			    !sc_gauss_into_f(fixed, fix, tmp, d, sig, g->pos, SC_REFLECT, NULL)) {
+			if (!sc_gauss_into_f(moving, m, tmp, d, sig, g->pos, SC_REFLECT, 1, NULL) ||
+			    !sc_gauss_into_f(fixed, fix, tmp, d, sig, g->pos, SC_REFLECT, step, NULL)) {
 				if (!buf_ws) free(buf);
 				if (!lines_ws) free(lines);
 				return 0;
@@ -542,6 +592,10 @@ static int fit_motion_ws(const sc_geom *g, const float *moving, const float *fix
 #ifdef SC_AVX2
 		if (sc_avx2()) {
 			top = build_mov_grad_avx2(ms, fs, d, st, step, mov);
+		} else
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+		if (1) {
+			top = build_mov_grad_neon(ms, fs, d, st, step, mov);
 		} else
 #endif
 		for (int i = 0; i < d[0]; i++)

@@ -22,8 +22,8 @@ FFT_ATTR static void FFT_NAME(const plan *p, double *re, double *im, double sgn,
 					} else {
 						for (int l = 0; l < LANES; l += 2) {
 							const float64x2_t rx = vld1q_f64(xr + l), ix = vld1q_f64(xi + l);
-							vst1q_f64(yr + l, vsubq_f64(vmulq_n_f64(rx, c), vmulq_n_f64(ix, s)));
-							vst1q_f64(yi + l, vaddq_f64(vmulq_n_f64(rx, s), vmulq_n_f64(ix, c)));
+							vst1q_f64(yr + l, vfmsq_n_f64(vmulq_n_f64(rx, c), ix, s));
+							vst1q_f64(yi + l, vfmaq_n_f64(vmulq_n_f64(rx, s), ix, c));
 						}
 					}
 #else
@@ -94,7 +94,7 @@ FFT_ATTR static void FFT_NAME(const plan *p, double *re, double *im, double sgn,
 						const float64x2_t pr = vaddq_f64(v1r, v2r), pi = vaddq_f64(v1i, v2i);
 						const float64x2_t mr = vmulq_n_f64(vsubq_f64(v1r, v2r), s3);
 						const float64x2_t mi = vmulq_n_f64(vsubq_f64(v1i, v2i), s3);
-						const float64x2_t hr = vaddq_f64(v0r, vmulq_n_f64(pr, c3)), hi = vaddq_f64(v0i, vmulq_n_f64(pi, c3));
+						const float64x2_t hr = vfmaq_n_f64(v0r, pr, c3), hi = vfmaq_n_f64(v0i, pi, c3);
 						vst1q_f64(dr + l, vaddq_f64(v0r, pr));         vst1q_f64(di + l, vaddq_f64(v0i, pi));
 						vst1q_f64(dr + q + l, vsubq_f64(hr, mi));      vst1q_f64(di + q + l, vaddq_f64(hi, mr));
 						vst1q_f64(dr + 2 * q + l, vaddq_f64(hr, mi));  vst1q_f64(di + 2 * q + l, vsubq_f64(hi, mr));
@@ -126,16 +126,16 @@ FFT_ATTR static void FFT_NAME(const plan *p, double *re, double *im, double sgn,
 						const float64x2_t t2i = vaddq_f64(x2i, x3i), d2i = vsubq_f64(x2i, x3i);
 						vst1q_f64(dr + l, vaddq_f64(vaddq_f64(x0r, t1r), t2r));
 						vst1q_f64(di + l, vaddq_f64(vaddq_f64(x0i, t1i), t2i));
-						const float64x2_t cr1 = vaddq_f64(vaddq_f64(x0r, vmulq_n_f64(t1r, c1)), vmulq_n_f64(t2r, c2));
-						const float64x2_t ci1 = vaddq_f64(vaddq_f64(x0i, vmulq_n_f64(t1i, c1)), vmulq_n_f64(t2i, c2));
-						const float64x2_t er1 = vaddq_f64(vmulq_n_f64(d1r, s1), vmulq_n_f64(d2r, s2));
-						const float64x2_t ei1 = vaddq_f64(vmulq_n_f64(d1i, s1), vmulq_n_f64(d2i, s2));
+						const float64x2_t cr1 = vfmaq_n_f64(vfmaq_n_f64(x0r, t1r, c1), t2r, c2);
+						const float64x2_t ci1 = vfmaq_n_f64(vfmaq_n_f64(x0i, t1i, c1), t2i, c2);
+						const float64x2_t er1 = vfmaq_n_f64(vmulq_n_f64(d1r, s1), d2r, s2);
+						const float64x2_t ei1 = vfmaq_n_f64(vmulq_n_f64(d1i, s1), d2i, s2);
 						vst1q_f64(dr + q + l, vsubq_f64(cr1, ei1));     vst1q_f64(di + q + l, vaddq_f64(ci1, er1));
 						vst1q_f64(dr + 4 * q + l, vaddq_f64(cr1, ei1)); vst1q_f64(di + 4 * q + l, vsubq_f64(ci1, er1));
-						const float64x2_t cr2 = vaddq_f64(vaddq_f64(x0r, vmulq_n_f64(t1r, c2)), vmulq_n_f64(t2r, c1));
-						const float64x2_t ci2 = vaddq_f64(vaddq_f64(x0i, vmulq_n_f64(t1i, c2)), vmulq_n_f64(t2i, c1));
-						const float64x2_t er2 = vsubq_f64(vmulq_n_f64(d1r, s2), vmulq_n_f64(d2r, s1));
-						const float64x2_t ei2 = vsubq_f64(vmulq_n_f64(d1i, s2), vmulq_n_f64(d2i, s1));
+						const float64x2_t cr2 = vfmaq_n_f64(vfmaq_n_f64(x0r, t1r, c2), t2r, c1);
+						const float64x2_t ci2 = vfmaq_n_f64(vfmaq_n_f64(x0i, t1i, c2), t2i, c1);
+						const float64x2_t er2 = vfmsq_n_f64(vmulq_n_f64(d1r, s2), d2r, s1);
+						const float64x2_t ei2 = vfmsq_n_f64(vmulq_n_f64(d1i, s2), d2i, s1);
 						vst1q_f64(dr + 2 * q + l, vsubq_f64(cr2, ei2)); vst1q_f64(di + 2 * q + l, vaddq_f64(ci2, er2));
 						vst1q_f64(dr + 3 * q + l, vaddq_f64(cr2, ei2)); vst1q_f64(di + 3 * q + l, vsubq_f64(ci2, er2));
 					}
@@ -181,22 +181,22 @@ FFT_ATTR static void FFT_NAME(const plan *p, double *re, double *im, double sgn,
 						const float64x2_t t3i = vaddq_f64(x3i, x4i), d3i = vsubq_f64(x3i, x4i);
 						vst1q_f64(dr + l, vaddq_f64(vaddq_f64(vaddq_f64(x0r, t1r), t2r), t3r));
 						vst1q_f64(di + l, vaddq_f64(vaddq_f64(vaddq_f64(x0i, t1i), t2i), t3i));
-						const float64x2_t cr1 = vaddq_f64(vaddq_f64(vaddq_f64(x0r, vmulq_n_f64(t1r, c1)), vmulq_n_f64(t2r, c2)), vmulq_n_f64(t3r, c3));
-						const float64x2_t ci1 = vaddq_f64(vaddq_f64(vaddq_f64(x0i, vmulq_n_f64(t1i, c1)), vmulq_n_f64(t2i, c2)), vmulq_n_f64(t3i, c3));
-						const float64x2_t er1 = vaddq_f64(vaddq_f64(vmulq_n_f64(d1r, s1), vmulq_n_f64(d2r, s2)), vmulq_n_f64(d3r, s3));
-						const float64x2_t ei1 = vaddq_f64(vaddq_f64(vmulq_n_f64(d1i, s1), vmulq_n_f64(d2i, s2)), vmulq_n_f64(d3i, s3));
+						const float64x2_t cr1 = vfmaq_n_f64(vfmaq_n_f64(vfmaq_n_f64(x0r, t1r, c1), t2r, c2), t3r, c3);
+						const float64x2_t ci1 = vfmaq_n_f64(vfmaq_n_f64(vfmaq_n_f64(x0i, t1i, c1), t2i, c2), t3i, c3);
+						const float64x2_t er1 = vfmaq_n_f64(vfmaq_n_f64(vmulq_n_f64(d1r, s1), d2r, s2), d3r, s3);
+						const float64x2_t ei1 = vfmaq_n_f64(vfmaq_n_f64(vmulq_n_f64(d1i, s1), d2i, s2), d3i, s3);
 						vst1q_f64(dr + q + l, vsubq_f64(cr1, ei1));     vst1q_f64(di + q + l, vaddq_f64(ci1, er1));
 						vst1q_f64(dr + 6 * q + l, vaddq_f64(cr1, ei1)); vst1q_f64(di + 6 * q + l, vsubq_f64(ci1, er1));
-						const float64x2_t cr2 = vaddq_f64(vaddq_f64(vaddq_f64(x0r, vmulq_n_f64(t1r, c2)), vmulq_n_f64(t2r, c3)), vmulq_n_f64(t3r, c1));
-						const float64x2_t ci2 = vaddq_f64(vaddq_f64(vaddq_f64(x0i, vmulq_n_f64(t1i, c2)), vmulq_n_f64(t2i, c3)), vmulq_n_f64(t3i, c1));
-						const float64x2_t er2 = vsubq_f64(vsubq_f64(vmulq_n_f64(d1r, s2), vmulq_n_f64(d2r, s3)), vmulq_n_f64(d3r, s1));
-						const float64x2_t ei2 = vsubq_f64(vsubq_f64(vmulq_n_f64(d1i, s2), vmulq_n_f64(d2i, s3)), vmulq_n_f64(d3i, s1));
+						const float64x2_t cr2 = vfmaq_n_f64(vfmaq_n_f64(vfmaq_n_f64(x0r, t1r, c2), t2r, c3), t3r, c1);
+						const float64x2_t ci2 = vfmaq_n_f64(vfmaq_n_f64(vfmaq_n_f64(x0i, t1i, c2), t2i, c3), t3i, c1);
+						const float64x2_t er2 = vfmsq_n_f64(vfmsq_n_f64(vmulq_n_f64(d1r, s2), d2r, s3), d3r, s1);
+						const float64x2_t ei2 = vfmsq_n_f64(vfmsq_n_f64(vmulq_n_f64(d1i, s2), d2i, s3), d3i, s1);
 						vst1q_f64(dr + 2 * q + l, vsubq_f64(cr2, ei2)); vst1q_f64(di + 2 * q + l, vaddq_f64(ci2, er2));
 						vst1q_f64(dr + 5 * q + l, vaddq_f64(cr2, ei2)); vst1q_f64(di + 5 * q + l, vsubq_f64(ci2, er2));
-						const float64x2_t cr3 = vaddq_f64(vaddq_f64(vaddq_f64(x0r, vmulq_n_f64(t1r, c3)), vmulq_n_f64(t2r, c1)), vmulq_n_f64(t3r, c2));
-						const float64x2_t ci3 = vaddq_f64(vaddq_f64(vaddq_f64(x0i, vmulq_n_f64(t1i, c3)), vmulq_n_f64(t2i, c1)), vmulq_n_f64(t3i, c2));
-						const float64x2_t er3 = vaddq_f64(vsubq_f64(vmulq_n_f64(d1r, s3), vmulq_n_f64(d2r, s1)), vmulq_n_f64(d3r, s2));
-						const float64x2_t ei3 = vaddq_f64(vsubq_f64(vmulq_n_f64(d1i, s3), vmulq_n_f64(d2i, s1)), vmulq_n_f64(d3i, s2));
+						const float64x2_t cr3 = vfmaq_n_f64(vfmaq_n_f64(vfmaq_n_f64(x0r, t1r, c3), t2r, c1), t3r, c2);
+						const float64x2_t ci3 = vfmaq_n_f64(vfmaq_n_f64(vfmaq_n_f64(x0i, t1i, c3), t2i, c1), t3i, c2);
+						const float64x2_t er3 = vfmaq_n_f64(vfmsq_n_f64(vmulq_n_f64(d1r, s3), d2r, s1), d3r, s2);
+						const float64x2_t ei3 = vfmaq_n_f64(vfmsq_n_f64(vmulq_n_f64(d1i, s3), d2i, s1), d3i, s2);
 						vst1q_f64(dr + 3 * q + l, vsubq_f64(cr3, ei3)); vst1q_f64(di + 3 * q + l, vaddq_f64(ci3, er3));
 						vst1q_f64(dr + 4 * q + l, vaddq_f64(cr3, ei3)); vst1q_f64(di + 4 * q + l, vsubq_f64(ci3, er3));
 					}
@@ -254,10 +254,10 @@ FFT_ATTR static void FFT_NAME(const plan *p, double *re, double *im, double sgn,
 							const double *restrict tr = sr + a * LANES, *restrict ti = si + a * LANES;
 							const double *restrict fr = sr + (r - a) * LANES, *restrict fi = si + (r - a) * LANES;
 							for (int v = 0; v < 4; v++) {
-								cr[v] = vaddq_f64(cr[v], vmulq_n_f64(vld1q_f64(tr + 2 * v), c));
-								ci[v] = vaddq_f64(ci[v], vmulq_n_f64(vld1q_f64(ti + 2 * v), c));
-								er[v] = vaddq_f64(er[v], vmulq_n_f64(vld1q_f64(fr + 2 * v), s));
-								ei[v] = vaddq_f64(ei[v], vmulq_n_f64(vld1q_f64(fi + 2 * v), s));
+								cr[v] = vfmaq_n_f64(cr[v], vld1q_f64(tr + 2 * v), c);
+								ci[v] = vfmaq_n_f64(ci[v], vld1q_f64(ti + 2 * v), c);
+								er[v] = vfmaq_n_f64(er[v], vld1q_f64(fr + 2 * v), s);
+								ei[v] = vfmaq_n_f64(ei[v], vld1q_f64(fi + 2 * v), s);
 							}
 						}
 						for (int v = 0; v < 4; v++) {

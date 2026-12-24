@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DIPY’s SuCor · WebAssembly port</title>
+  <link rel="icon" type="image/svg+xml" href="./SuCorLogo.svg?no-inline">
+  <link rel="stylesheet" href="./src/style.css">
+</head>
+<body>
+  <header>
+    <img src="./SuCorLogo.svg?no-inline" alt="SuCor">
+    <select id="source" aria-label="Source" title="Source" disabled>
+      <optgroup label="Examples">
+        <option value="single">Example · Single DWI</option>
+        <option value="reverse">Example · DWI + reverse b0</option>
+        <option value="pair" selected>Example · DWI + reverse DWI</option>
+      </optgroup>
+      <optgroup label="Your files">
+        <option value="choose-single">Choose single DWI…</option>
+        <option value="choose-pair">Choose pair…</option>
+      </optgroup>
+      <option value="local" hidden>My scans</option>
+    </select>
+    <select id="series" disabled aria-label="Displayed series"></select>
+    <div class="switch" role="group" aria-label="Compare images">
+      <button id="original" aria-pressed="true">Original</button>
+      <button id="corrected" aria-pressed="false" disabled>Corrected</button>
+    </div>
+    <button id="compare" disabled title="Show corrected" aria-label="Show corrected"><i data-icon="switch-horizontal"></i></button>
+    <div class="space"></div>
+    <button id="run" disabled><i data-icon="player-play"></i><i data-icon="player-stop"></i><span>Run SuCor</span></button>
+    <button id="download" disabled title="Download results (.zip)" aria-label="Download results"><i data-icon="download"></i></button>
+    <span class="divider"></span>
+    <select id="view" aria-label="View">
+      <option value="3">Multiplanar</option>
+      <option value="0">Axial</option>
+      <option value="1">Coronal</option>
+      <option value="2">Sagittal</option>
+      <option value="4">3D render</option>
+    </select>
+    <button id="more" popovertarget="options" title="View options and guide" aria-label="View options and guide"><i data-icon="dots"></i></button>
+  </header>
+  <div id="options" popover>
+    <div id="mobileView"></div>
+    <fieldset id="space">
+      <legend>Slice space</legend>
+      <label><input type="radio" name="space" value="image">Image</label>
+      <label><input type="radio" name="space" value="world" checked>World</label>
+    </fieldset>
+    <button id="crosshair" aria-pressed="true"><i data-icon="focus-2"></i>Crosshair</button>
+    <button id="reset"><i data-icon="rotate-2"></i>Reset view</button>
+    <button id="guide"><i data-icon="help-circle"></i>Quick guide</button>
+    <button id="aboutBtn"><i data-icon="info-circle"></i>About SuCor</button>
+  </div>
+  <main>
+    <canvas id="scan" aria-label="Interactive MRI slices and 3D view"></canvas>
+    <div id="empty">Loading demo scans…</div>
+    <div id="status" role="status" hidden></div>
+  </main>
+  <footer>
+    <div class="controls">
+      <button id="prev" aria-label="Previous volume" title="Previous volume"><i data-icon="player-skip-back"></i></button>
+      <button id="play" aria-label="Play" title="Play"><i data-icon="player-play"></i><i data-icon="player-pause"></i></button>
+      <button id="next" aria-label="Next volume" title="Next volume"><i data-icon="player-skip-forward"></i></button>
+      <label for="seek">Vol <b id="number">–</b> <span id="total"></span></label>
+    </div>
+    <div class="plot" title="Voxel signal across volumes · Drag to seek">
+      <canvas id="trace" aria-hidden="true"></canvas>
+      <input type="range" id="seek" min="1" max="1" value="1" aria-label="Volume">
+    </div>
+    <div id="info">
+      <strong id="filename"></strong><span id="weight"></span><span id="dims"></span><span id="voxel"></span>
+    </div>
+  </footer>
+  <dialog id="manager" aria-labelledby="inputTitle">
+    <div class="row"><h2 id="inputTitle">Input series</h2><button id="clear">Clear all</button></div>
+    <p id="description"></p>
+    <div id="items"></div>
+    <p>Select each DWI together with its matching .bval, .bvec and, if available, .json files, or choose their folder. Check the phase encoding before running.</p>
+    <div class="row imports">
+      <button id="open"><i data-icon="file-plus"></i>NIfTI or DICOM files</button>
+      <button id="folder"><i data-icon="folder-plus"></i>Choose folder</button>
+    </div>
+    <input type="file" id="files" multiple hidden>
+    <input type="file" id="directory" webkitdirectory multiple hidden>
+    <p id="message" role="status"></p>
+    <div class="row bottom">
+      <button id="cancel">Cancel</button>
+      <button id="done">Use scans</button>
+    </div>
+  </dialog>
+  <template id="item">
+    <div class="item">
+      <i data-icon="stack-2"></i>
+      <span><strong></strong><small></small></span>
+      <select class="pe" aria-label="Phase encoding" title="Phase encoding in NIfTI axes">
+        <option value="">PE?</option>
+        <option>i</option><option>i-</option><option>j</option><option>j-</option><option>k</option><option>k-</option>
+      </select>
+      <button class="remove" title="Remove series"><i data-icon="x"></i></button>
+    </div>
+  </template>
+  <dialog id="chooser" aria-labelledby="chooseTitle">
+    <h2 id="chooseTitle">Choose input series</h2>
+    <p>Select a DWI first, then its opposite phase-encoded series if required.</p>
+    <form method="dialog">
+      <label for="first">DWI series</label><select id="first"></select>
+      <label id="other" for="second">Reverse series</label><select id="second"></select>
+      <div class="row bottom"><button value="cancel">Cancel</button><button value="use">Use selected</button></div>
+    </form>
+  </dialog>
+  <dialog id="about" aria-labelledby="aboutTitle">
+    <form method="dialog"><button aria-label="Close About"><i data-icon="x"></i></button></form>
+    <h2 id="aboutTitle">About SuCor</h2>
+    <p>Sreekar Chigurupati and Eleftherios Garyfallidis developed SuCor to correct susceptibility distortion in MRI. The <a href="https://github.com/dipy/dipy/pull/4343" target="_blank" rel="noopener">DIPY team's Python implementation</a> is the reference.</p>
+    <p>This demo runs a <a href="https://www.npmjs.com/package/@dipy/sucor" target="_blank" rel="noopener">WebAssembly port</a> of DIPY's motion, eddy-current and susceptibility correction routines. dcm2niix converts DICOM files and NiiVue displays the scans. Your images stay in this browser.</p>
+    <h3>Original paper</h3>
+    <p>Sreekar Chigurupati and Eleftherios Garyfallidis (2026).
+      <a href="https://arxiv.org/abs/2603.16758" target="_blank" rel="noopener">SuCor: Susceptibility Distortion Correction via Parameter-Free and Self-Regularized Optimal Transport</a>. arXiv:2603.16758.</p>
+  </dialog>
+  <dialog id="help" aria-labelledby="guideTitle">
+    <form method="dialog"><button aria-label="Close guide"><i data-icon="x"></i></button></form>
+    <h2 id="guideTitle">Using SuCor</h2>
+    <p>Choose an example or open your own files from Source. Use the series menu to switch, add or clear inputs. DICOM files are converted locally with dcm2niix.</p>
+    <p><b>Paired DWI</b> needs two 4D scans. <b>DWI + reverse b0</b> uses one 4D scan and a single opposite b0. Both need matching grids, readout times and opposite phase encoding, such as j and j-.</p>
+    <p><b>Single DWI</b> corrects eddy currents and motion only. Motion estimates may be less stable without a susceptibility field.</p>
+    <p>SuCor infers the correction from the scans. Click a slice to sample its signal, scroll to move through slices, or drag the timeline to change volumes. After correction, switch between Original and Corrected at the same volume.</p>
+    <p>In the … menu, Image follows the scan’s voxel grid. World aligns slices with the anatomical axes defined by the NIfTI transform. This only changes the view.</p>
+    <p>Download the ZIP for corrected NIfTI images, rotated gradients and available maps or transforms. In file names, plus is the first scan and minus the second. The field is relative to the first. Processing stays in this tab.</p>
+  </dialog>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

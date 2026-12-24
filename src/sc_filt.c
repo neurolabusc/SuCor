@@ -18,7 +18,7 @@ static double *gauss_kernel(double sigma, int r, double *sbuf) {
 	if (!w) return NULL;
 	double sum = 0;
 	for (int j = 0; j <= r; j++) {
-		w[j] = exp(-0.5 / (sigma * sigma) * j * j);
+		w[j] = exp(-0.5 / (sigma * sigma) * ((double)j * j));
 		sum += j ? 2 * w[j] : w[j];
 	}
 	for (int j = 0; j <= r; j++) w[j] /= sum;
@@ -70,11 +70,78 @@ typedef double quad __attribute__((vector_size(32)));
 #define NAME(x) CAT(x, _d)
 #include "sc_filt.inc"
 
-int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p) {
-	return gauss_f(src, dst, tmp, d, sigma, order, border, p, NULL);
+int sc_upsample_d(const double *v, const int cd[3], int ss, double *out, const int d[3], sc_pool *p) {
+	axis_table t[3];
+	int ok = tables(t, d);
+	for (int a = 0; ok && a < 3; a++)
+		for (int i = 0; i < d[a]; i++) {
+			double x = (i - 0.5 * (ss - 1)) / ss;
+			x = x < 0 ? 0 : x > cd[a] - 1 ? cd[a] - 1 : x;
+			table_set(&t[a], i, x, cd[a]);
+		}
+	tctx_d c = { v, out, cd, d, t };
+#ifdef SC_AVX2
+	if (ok) ok = sc_parallel(p, (size_t)d[0], sc_avx2() ? tri_planes_avx2_d : tri_planes_d, &c, (size_t)cd[2] * sizeof(double));
+#else
+	if (ok) ok = sc_parallel(p, (size_t)d[0], tri_planes_d, &c, (size_t)cd[2] * sizeof(double));
+#endif
+	tables_free(t);
+	return ok;
+}
+
+// DIPY's fluid levels interpolate z, then y, then x in float32, even for PE=i or j.
+typedef struct { const float *v; float *out; size_t src[3], dst[3]; int dim[3], cd[3], ss; } expand_ctx;
+typedef struct { size_t lo, hi; float w0, w1; } linear_sample;
+
+static inline linear_sample expand_axis(const expand_ctx *c, int axis, int i, float scale, float shift) {
+	const int last = c->cd[axis] - 1;
+	const float x = fminf(fmaxf(scale * i - shift, 0), last);
+	const int a = (int)x;
+	const float w = x - a;
+	const size_t step = c->src[axis];
+	return (linear_sample){ a * step, (a < last ? a + 1 : a) * step, 1 - w, w };
+}
+
+static inline float blend_z(const float *v, linear_sample z) {
+	return z.w0 * v[z.lo] + z.w1 * v[z.hi];
+}
+
+static void expand_planes(size_t lo, size_t hi, void *arg, void *ws) {
+	const expand_ctx *c = arg;
+	const float scale = 1.0f / c->ss, shift = (c->ss - 1) / (2.0f * c->ss);
+	(void)ws;
+	for (size_t i = lo; i < hi; i++) {
+		const linear_sample x = expand_axis(c, 0, (int)i, scale, shift);
+		for (int j = 0; j < c->dim[1]; j++) {
+			const linear_sample y = expand_axis(c, 1, j, scale, shift);
+			const float *a = c->v + x.lo, *b = c->v + x.hi;
+			float *dst = c->out + i * c->dst[0] + j * c->dst[1];
+			for (int k = 0; k < c->dim[2]; k++) {
+				const linear_sample z = expand_axis(c, 2, k, scale, shift);
+				dst[k * c->dst[2]] = x.w0 * (y.w0 * blend_z(a + y.lo, z) + y.w1 * blend_z(a + y.hi, z))
+				                   + x.w1 * (y.w0 * blend_z(b + y.lo, z) + y.w1 * blend_z(b + y.hi, z));
+			}
+		}
+	}
+}
+
+void sc_upsample_f(const float *v, const int cd[3], int ss, float *out, const sc_geom *g, sc_pool *p) {
+	expand_ctx c = { .v = v, .out = out, .ss = ss };
+	size_t src = 1, dst = 1;
+	for (int i = 2; i >= 0; i--) {
+		const int ax = g->ax[i];
+		c.src[ax] = src; c.dst[ax] = dst;
+		c.cd[ax] = cd[i]; c.dim[ax] = g->d[i];
+		src *= cd[i]; dst *= g->d[i];
+	}
+	sc_parallel(p, (size_t)c.dim[0], expand_planes, &c, 0);
+}
+
+int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, int every, sc_pool *p) {
+	return gauss_f(src, dst, tmp, d, sigma, order, border, every, p, NULL);
 }
 int sc_gauss_into_max_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p, double *out_max) {
-	return gauss_f(src, dst, tmp, d, sigma, order, border, p, out_max);
+	return gauss_f(src, dst, tmp, d, sigma, order, border, 1, p, out_max);
 }
 
 // Python's round(s * 0.5): ties to even.
@@ -109,9 +176,9 @@ int sc_half_f(const float *v, const int d[3], float *out) {
 	}
 	tctx_f c = { v, out, d, o, t };
 #ifdef SC_AVX2
-	if (ok) { if (sc_avx2()) tri_planes_avx2_f(0, (size_t)o[0], &c, NULL); else tri_planes_f(0, (size_t)o[0], &c, NULL); }
+	if (ok) ok = sc_parallel(NULL, (size_t)o[0], sc_avx2() ? tri_planes_avx2_f : tri_planes_f, &c, (size_t)d[2] * sizeof(double));
 #else
-	if (ok) tri_planes_f(0, (size_t)o[0], &c, NULL);
+	if (ok) ok = sc_parallel(NULL, (size_t)o[0], tri_planes_f, &c, (size_t)d[2] * sizeof(double));
 #endif
 	if (!use_stack) tables_free(t);
 	return ok;
@@ -442,6 +509,21 @@ static void deviation_task(size_t i0, size_t i1, void *arg, void *ws) {
 	(void)ws;
 	const size_t end = i1 * SPLIT < d->n ? i1 * SPLIT : d->n;
 	for (size_t i = i0 * SPLIT; i < end; i++) d->x[i] = fabs(d->x[i] - d->m);
+}
+
+// scipy.stats.median_abs_deviation preserves the dtype of the fluid gradients.
+static void deviation_task_f(size_t i0, size_t i1, void *arg, void *ws) {
+	const deviation *d = arg;
+	const float m = (float)d->m;
+	(void)ws;
+	const size_t end = i1 * SPLIT < d->n ? i1 * SPLIT : d->n;
+	for (size_t i = i0 * SPLIT; i < end; i++) d->x[i] = fabsf((float)d->x[i] - m);
+}
+
+double sc_mad_sd_f(double *x, size_t n, sc_pool *p) {
+	deviation d = { x, sc_median(x, n, p), n };
+	sc_parallel(p, (n + SPLIT - 1) / SPLIT, deviation_task_f, &d, 0);
+	return (float)sc_median(x, n, p) / 0.6744897501960817f;
 }
 
 double sc_mad_sd(double *x, size_t n, sc_pool *p) {

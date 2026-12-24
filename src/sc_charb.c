@@ -10,8 +10,7 @@ typedef double pair __attribute__((vector_size(16))); // two lanes, as Neon and 
 static const signed char edge_lo[NEDGE][3] = { {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,1,0}, {0,0,0}, {0,0,1}, {0,0,0}, {0,0,1} };
 static const signed char edge_hi[NEDGE][3] = { {1,0,0}, {0,1,0}, {0,0,1}, {1,1,0}, {1,0,0}, {1,0,1}, {1,0,0}, {0,1,1}, {0,1,0} };
 
-static double grad_sd(double *t, size_t m, sc_pool *p) { return m < 10 ? 0.0 : sc_mad_sd(t, m, p); }
-#define CROSS_GRAD_SD(NAME, REAL) \
+#define CROSS_GRAD_SD(NAME, REAL, MAD) \
 typedef struct { const REAL *u; const int *d; size_t s0, s1; size_t *off0, *off1; double *tmp; } NAME##_ctx; \
 static void NAME##_count(size_t i0, size_t i1, void *arg, void *ws) { \
 	const NAME##_ctx *c = (const NAME##_ctx *)arg; \
@@ -51,7 +50,7 @@ double NAME(const REAL *u, const int d[3], double *tmp, sc_pool *p) { \
 		for (int i = 0; i < d[0]; i++) { const size_t k = c.off1[i]; c.off1[i] = m; m += k; } \
 		sc_parallel(p, (size_t)d[0], NAME##_fill, &c, 0); \
 		free(offs); \
-		return grad_sd(tmp, m, p); \
+		return m < 10 ? 0.0 : MAD(tmp, m, p); \
 	} \
 	size_t m = 0; \
 	for (size_t q = 0; q + s0 < nv; q++) { tmp[m] = (double)(u[q + s0] - u[q]); m += tmp[m] != 0; } \
@@ -59,10 +58,10 @@ double NAME(const REAL *u, const int d[3], double *tmp, sc_pool *p) { \
 		const REAL *r = u + (size_t)i * s0; \
 		for (size_t q = 0; q + s1 < s0; q++) { tmp[m] = (double)(r[q + s1] - r[q]); m += tmp[m] != 0; } \
 	} \
-	return grad_sd(tmp, m, p); \
+	return m < 10 ? 0.0 : MAD(tmp, m, p); \
 }
-CROSS_GRAD_SD(sc_cross_grad_sd_f, float)
-CROSS_GRAD_SD(sc_cross_grad_sd_d, double)
+CROSS_GRAD_SD(sc_cross_grad_sd_f, float, sc_mad_sd_f)
+CROSS_GRAD_SD(sc_cross_grad_sd_d, double, sc_mad_sd)
 
 // First differences along one axis that end on a valid line.
 static size_t valid_diffs(const double *f, const unsigned char *valid, const int d[3], int ax, double *t) {
@@ -125,12 +124,22 @@ typedef struct {
 static double dot_line(const double *a, const double *b, size_t m) {
 	pair acc = { 0, 0 };
 	size_t k = 0;
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+	pair acc1 = { 0, 0 };
+	for (; k + 4 <= m; k += 4) {
+		acc = vfmaq_f64(acc, vld1q_f64(a + k), vld1q_f64(b + k));
+		acc1 = vfmaq_f64(acc1, vld1q_f64(a + k + 2), vld1q_f64(b + k + 2));
+	}
+	acc = vaddq_f64(acc, acc1);
+	for (; k + 2 <= m; k += 2) acc = vfmaq_f64(acc, vld1q_f64(a + k), vld1q_f64(b + k));
+#else
 	for (; k + 2 <= m; k += 2) {
 		pair x, y;
 		memcpy(&x, a + k, sizeof(x));
 		memcpy(&y, b + k, sizeof(y));
 		acc += x * y;
 	}
+#endif
 	double s = acc[0] + acc[1];
 	for (; k < m; k++) s += a[k] * b[k];
 	return s;
@@ -138,6 +147,20 @@ static double dot_line(const double *a, const double *b, size_t m) {
 static double diff2_line(const double *a, const double *b, size_t m) {
 	pair acc = { 0, 0 };
 	size_t k = 0;
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+	pair acc1 = { 0, 0 };
+	for (; k + 4 <= m; k += 4) {
+		const pair d0 = vsubq_f64(vld1q_f64(a + k), vld1q_f64(b + k));
+		const pair d1 = vsubq_f64(vld1q_f64(a + k + 2), vld1q_f64(b + k + 2));
+		acc = vfmaq_f64(acc, d0, d0);
+		acc1 = vfmaq_f64(acc1, d1, d1);
+	}
+	acc = vaddq_f64(acc, acc1);
+	for (; k + 2 <= m; k += 2) {
+		const pair d = vsubq_f64(vld1q_f64(a + k), vld1q_f64(b + k));
+		acc = vfmaq_f64(acc, d, d);
+	}
+#else
 	for (; k + 2 <= m; k += 2) {
 		pair x, y;
 		memcpy(&x, a + k, sizeof(x));
@@ -145,6 +168,7 @@ static double diff2_line(const double *a, const double *b, size_t m) {
 		const pair d = x - y;
 		acc += d * d;
 	}
+#endif
 	double s = acc[0] + acc[1];
 	for (; k < m; k++) s += (a[k] - b[k]) * (a[k] - b[k]);
 	return s;
@@ -183,11 +207,34 @@ static void weight_task(size_t i0, size_t i1, void *arg, void *ws) {
 						continue;
 					}
 					double *restrict w = c->w[e] + q;
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+					const float64x2_t vdd = vdupq_n_f64(dd), vlen = vdupq_n_f64(len2), vinv = vdupq_n_f64(1.0 / dl), vlam = vdupq_n_f64(lam);
+					float64x2_t vsum = vdupq_n_f64(0);
+					int k = 0;
+					for (; k + 2 <= m; k += 2) {
+						const float64x2_t t = vsubq_f64(vld1q_f64(a + k), vld1q_f64(b + k));
+						const float64x2_t s = vfmaq_f64(vdd, vmulq_f64(t, t), vlen);
+						float64x2_t r = vrsqrteq_f64(s);
+						r = vmulq_f64(r, vrsqrtsq_f64(vmulq_f64(s, r), r));
+						r = vmulq_f64(r, vrsqrtsq_f64(vmulq_f64(s, r), r));
+						r = vmulq_f64(r, vrsqrtsq_f64(vmulq_f64(s, r), r));
+						const float64x2_t wi = vmulq_f64(vinv, r);
+						vsum = vaddq_f64(vsum, wi);
+						vst1q_f64(w + k, vmulq_f64(wi, vlam));
+					}
+					sum += vaddvq_f64(vsum);
+					for (; k < m; k++) {
+						const double t = a[k] - b[k], wi = 1.0 / (dl * sqrt(dd + t * t * len2));
+						sum += wi;
+						w[k] = wi * lam;
+					}
+#else
 					for (int k = 0; k < m; k++) {
 						const double t = a[k] - b[k];
 						w[k] = 1.0 / (dl * sqrt(dd + t * t * len2));
 					}
 					for (int k = 0; k < m; k++) { sum += w[k]; w[k] *= lam; }
+#endif
 				}
 			c->plane[i * NEDGE + (size_t)e] = sum;
 		}
@@ -224,6 +271,17 @@ static void operator_task(size_t i0, size_t i1, void *arg, void *ws) {
 					k++;
 					continue;
 				}
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+				float64x2_t x0 = vld1q_f64(o + k), x1 = vld1q_f64(o + k + 2);
+				const float64x2_t y0 = vld1q_f64(u + k), y1 = vld1q_f64(u + k + 2);
+				for (int h = 0; h < nt; h++) {
+					const double *w = t[h].w + (k - t[h].k0), *v = t[h].v + (k - t[h].k0);
+					x0 = vfmaq_f64(x0, vld1q_f64(w), vsubq_f64(y0, vld1q_f64(v)));
+					x1 = vfmaq_f64(x1, vld1q_f64(w + 2), vsubq_f64(y1, vld1q_f64(v + 2)));
+				}
+				vst1q_f64(o + k, x0);
+				vst1q_f64(o + k + 2, x1);
+#else
 				double x[B], y[B];
 				memcpy(x, o + k, sizeof(x));
 				memcpy(y, u + k, sizeof(y));
@@ -232,6 +290,7 @@ static void operator_task(size_t i0, size_t i1, void *arg, void *ws) {
 					for (int l = 0; l < B; l++) x[l] += w[l] * (y[l] - v[l]);
 				}
 				memcpy(o + k, x, sizeof(x));
+#endif
 				k += B;
 			}
 		}
@@ -412,6 +471,7 @@ SC_AVX2_FN static void operator_fly_task(size_t i0, size_t i1, void *arg, void *
 }
 #endif
 
+#if !defined(__aarch64__) || defined(__EMSCRIPTEN__)
 // Divide the spectrum by the symbol of the operator with constant weights: one column along axis 0.
 static void symbol_column(void *arg, int j, int k0, int m, double *re, double *im) {
 	const charb *c = (const charb *)arg;
@@ -433,6 +493,7 @@ static void symbol_column(void *arg, int j, int k0, int m, double *re, double *i
 		}
 	}
 }
+#endif
 #ifdef SC_AVX2
 SC_AVX2_FN static void symbol_column_avx2(void *arg, int j, int k0, int m, double *re, double *im) {
 	const charb *c = (const charb *)arg;
@@ -476,12 +537,58 @@ SC_AVX2_FN static void symbol_column_avx2(void *arg, int j, int k0, int m, doubl
 		}
 	}
 }
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+static void symbol_column_neon(void *arg, int j, int k0, int m, double *re, double *im) {
+	const charb *c = (const charb *)arg;
+	const double *l = c->sym, c1 = c->cs_c[1][j], s1 = c->cs_s[1][j];
+	const double *cc2 = c->cs_c[2] + k0, *cs2 = c->cs_s[2] + k0;
+	const float64x2_t vone = vdupq_n_f64(1.0), vfl = vdupq_n_f64(c->floor);
+	const double l2 = l[2], l5 = l[5], l6 = l[6], l7 = l[7], l8 = l[8];
+	const double base_add = l2 + l5 + l6 + l7 + l8, c1_term = l2 + (l7 + l8) * c1, s1_term = (l7 - l8) * s1;
+	const double l5p6 = l5 + l6, l5m6 = l5 - l6;
+	const int full = m == SC_FFT_LANES;
+	float64x2_t vc2[4], vs2[4];
+	if (full) {
+		for (int h = 0; h < 4; h++) {
+			vc2[h] = vld1q_f64(cc2 + 2 * h);
+			vs2[h] = vld1q_f64(cs2 + 2 * h);
+		}
+	}
+	for (int i = 0; i < c->d[0]; i++) {
+		const double c0 = c->cs_c[0][i], s0 = c->cs_s[0][i];
+		const double row = 1 + l[0] * (1 - c0) + l[1] * (1 - c1)
+		                 + l[3] * (1 - (c0 * c1 - s0 * s1)) + l[4] * (1 - (c0 * c1 + s0 * s1));
+		double *restrict r = re + (size_t)i * SC_FFT_LANES, *restrict q = im + (size_t)i * SC_FFT_LANES;
+		if (full) {
+			const float64x2_t va = vdupq_n_f64(row + base_add);
+			const double bc = c1_term + l5p6 * c0, bs = s1_term + l5m6 * s0;
+			for (int h = 0; h < 4; h++) {
+				const float64x2_t K = vmaxq_f64(vfmaq_n_f64(vfmsq_n_f64(va, vc2[h], bc), vs2[h], bs), vfl);
+				const float64x2_t f = vdivq_f64(vone, K);
+				vst1q_f64(r + 2 * h, vmulq_f64(vld1q_f64(r + 2 * h), f));
+				vst1q_f64(q + 2 * h, vmulq_f64(vld1q_f64(q + 2 * h), f));
+			}
+		} else {
+			const double a = row + base_add, bc = c1_term + l5p6 * c0, bs = s1_term + l5m6 * s0;
+			for (int h = 0; h < m; h++) {
+				const double K = a - bc * cc2[h] + bs * cs2[h];
+				const double f = 1.0 / (K > c->floor ? K : c->floor);
+				r[h] *= f;
+				q[h] *= f;
+			}
+		}
+	}
+}
 #endif
 static sc_spectral pick_symbol(void) {
 #ifdef SC_AVX2
 	if (sc_avx2()) return symbol_column_avx2;
-#endif
 	return symbol_column;
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+	return symbol_column_neon;
+#else
+	return symbol_column;
+#endif
 }
 static void symbol_weights(charb *c) {
 	for (int e = 0; e < NEDGE; e++) c->sym[e] = 2 * edge_lambda(c, e) * c->mean[e];
@@ -581,6 +688,27 @@ static void step_task(size_t i0, size_t i1, void *arg, void *ws) {
 		const double *s = c->s + i * m, *q = c->q + i * m;
 		pair acc = { 0, 0 };
 		size_t k = 0;
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+		const float64x2_t vf = vdupq_n_f64(f), vg = vdupq_n_f64(g);
+		pair acc1 = { 0, 0 };
+		for (; k + 4 <= m; k += 4) {
+			vst1q_f64(x + k, vfmaq_f64(vld1q_f64(x + k), vf, vld1q_f64(s + k)));
+			vst1q_f64(x + k + 2, vfmaq_f64(vld1q_f64(x + k + 2), vf, vld1q_f64(s + k + 2)));
+			const float64x2_t r0 = vfmaq_f64(vld1q_f64(r + k), vg, vld1q_f64(q + k));
+			const float64x2_t r1 = vfmaq_f64(vld1q_f64(r + k + 2), vg, vld1q_f64(q + k + 2));
+			vst1q_f64(r + k, r0);
+			vst1q_f64(r + k + 2, r1);
+			acc = vfmaq_f64(acc, r0, r0);
+			acc1 = vfmaq_f64(acc1, r1, r1);
+		}
+		acc = vaddq_f64(acc, acc1);
+		for (; k + 2 <= m; k += 2) {
+			vst1q_f64(x + k, vfmaq_f64(vld1q_f64(x + k), vf, vld1q_f64(s + k)));
+			const float64x2_t r0 = vfmaq_f64(vld1q_f64(r + k), vg, vld1q_f64(q + k));
+			vst1q_f64(r + k, r0);
+			acc = vfmaq_f64(acc, r0, r0);
+		}
+#else
 		for (; k + 2 <= m; k += 2) {
 			pair vx, vs, vr, vq;
 			memcpy(&vx, x + k, sizeof(vx)); memcpy(&vs, s + k, sizeof(vs));
@@ -589,6 +717,7 @@ static void step_task(size_t i0, size_t i1, void *arg, void *ws) {
 			vr += g * vq; memcpy(r + k, &vr, sizeof(vr));
 			acc += vr * vr;
 		}
+#endif
 		double rr = acc[0] + acc[1];
 		for (; k < m; k++) { x[k] += f * s[k]; r[k] += g * q[k]; rr += r[k] * r[k]; }
 		c->plane[i] = rr;

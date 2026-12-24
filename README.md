@@ -1,9 +1,16 @@
-# SuCor
+# DIPY’s SuCor in C and WebAssembly
 
-Susceptibility, eddy-current and motion correction of echo-planar images from an opposite phase-encoding pair: the ground covered by FSL `topup` and `eddy`. A C99 port of SuCor [[SUCORREF]](#reference) in [DIPY](https://dipy.org) ([#4343](https://github.com/dipy/dipy/pull/4343)), targeting the behavior of DIPY commit `eb5a21688`. The native build needs Make, a GNU99-compatible C compiler, pthreads, libm and zlib development files. A WebAssembly build is also available.
+Sreekar Chigurupati and Eleftherios Garyfallidis developed SuCor to correct susceptibility distortion in echo-planar MRI using images acquired with opposite phase encoding. **The [DIPY team's Python implementation](https://github.com/dipy/dipy/pull/4343) is the reference.** If you use this port in your research, please [cite SuCor and DIPY](#reference).
+
+This repository ports DIPY's susceptibility, eddy-current and motion correction routines to C99. The goal is to reproduce DIPY's results across devices with few dependencies. You can run the port natively or in a browser through WebAssembly. Neither requires a Python installation.
+
+## Native quick start
+
+Building the command-line tool requires Make, a GNU99-compatible C compiler, pthreads, libm and zlib development files. On macOS, the first build instead fetches and builds zlib-ng, which needs Git, CMake and a network connection. `make ZLIB=-lz` uses the system zlib.
 
 ```bash
 make                                                              # builds bin/sucor
+./bin/sucor --version                                             # SuCor and reference DIPY versions
 ./bin/sucor PA_dwi.nii.gz AP_dwi.nii.gz --eddy --out_dir out      # diffusion
 ./bin/sucor PA_epi.nii.gz AP_epi.nii.gz --bold_file bold.nii.gz   # fMRI with a spin-echo fieldmap pair
 ./bin/sucor eddy dwi.nii.gz dwi.bval dwi.bvec                     # one series, without a pair
@@ -17,42 +24,63 @@ Like DIPY, it does not replace outlier slices or correct motion within a volume,
 
 Prefer `--eddy` with a pair to `sucor eddy` alone. Without a field, motion estimates can be unstable: on the DiffusionBench `dwi` data, DIPY's own move by 3.6 mm when its random voxel sample changes, and this port's do too.
 
+## Browser demo
+
+Run `cd html && bun install && bun run dev` and open [localhost:8092](http://localhost:8092/).
+The demo uses [@dipy/sucor](https://www.npmjs.com/package/@dipy/sucor) and downloads the 5 MiB DiffusionBench example on first use.
+The hosted demo (`.github/workflows/pages.yml`) runs the module built from this repository instead. The npm version is pinned to `0.2.0-rc.0`, which predates the intensity-gain fix of [DIPY PR #4393](https://github.com/dipy/dipy/pull/4393), so a local demo can differ from the native program when the two scans differ in intensity scale.
+For eddy correction, select each DWI with its matching `.bval`, `.bvec` and optional `.json`, or choose their folder. Processing stays in the browser.
+
 ## Native builds and comparisons
+
+### Reference implementation and precision
+
+We compare each stage with [DIPY PR #4393](https://github.com/dipy/dipy/pull/4393) at commit [`93ce41b62`](https://github.com/dipy/dipy/commit/93ce41b625124f2f2379695b0bd3b6f9ae8700ea). Python typically stores floating-point numbers in double precision, which NumPy calls `float64`. DIPY's [SuCor implementation](https://github.com/dipy/dipy/blob/93ce41b625124f2f2379695b0bd3b6f9ae8700ea/dipy/align/sucor.py) uses `float64` for optimal transport and regularization and `float32` for initial alignment and field refinement.
+
+The port also uses both precisions. It stores the displacement field in double precision and the diffusion series used for eddy correction in `float32`. Rounding can change when an iterative fit stops, so the [tests](#tests) compare final results with the variation between runs of the Python reference.
+
+### Building and benchmarking
 
 `make build/libsucor.so` builds the shared library for Python comparisons. `make release` builds the CLI, runs the unit tests and strips the executable in `build/release/`. On macOS the release target builds for Apple Silicon and Intel. See [release setup](RELEASING.md) for signing and publishing.
 
-On x86-64 the baseline is SSE2. The default build selects AVX2 kernels at runtime when the CPU supports both AVX2 and FMA. Set `SUCOR_SIMD=sse2` when running the CLI to force the baseline. Keep the Makefile's `-ffp-contract=off` and avoid global AVX2 flags. The unit tests require bitwise agreement for Gaussian filtering and FFT output across vector widths. Under AVX2, the filtered-FFT dot product, cubic-spline resampling, the fluid and Charbonnier solvers, the Cholesky factorization and the eddy fits can round differently, because they change the summation order, use explicit FMA or, for the Charbonnier weights, a refined reciprocal square root. For a fixed SIMD setting, changing the thread count must preserve results.
+On x86-64 the baseline is SSE2. The default build selects AVX2 kernels at runtime when the CPU supports both AVX2 and FMA. Set `SUCOR_SIMD=sse2` when running the CLI to force the baseline. Keep the Makefile's `-ffp-contract=off` and avoid global AVX2 flags. The unit tests require bitwise agreement for Gaussian filtering and FFT output across vector widths. Under AVX2, the filtered-FFT dot product, cubic-spline resampling, the fluid and Charbonnier solvers, the Cholesky factorization and the eddy fits can round differently, because they change the summation order, use explicit FMA or, for the Charbonnier weights, a refined reciprocal square root. On ARM64, the native build also fuses the FFT, the initial alignment and the rigid fits, and refines a reciprocal square root for the Charbonnier weights. For a fixed SIMD setting, changing the thread count must preserve results.
 
-The CLI buffers gzip reads and can compress output chunks in parallel while writing a single gzip member per `.nii.gz` file. To compare system zlib with optional [zlib-ng](https://github.com/zlib-ng/zlib-ng), point `ZLIBNG` at the build directory containing the compatibility headers and `libz.a`. Use separate object directories so Make recompiles the I/O code with the matching headers.
+The CLI buffers gzip reads and can compress output chunks in parallel while writing a single gzip member per `.nii.gz` file. On macOS it links a pinned [zlib-ng](https://github.com/zlib-ng/zlib-ng), built by `scripts/zlib-ng.sh` in `build/zlib-ng-universal`, and `ZLIB=-lz` selects the system zlib. Elsewhere the system zlib is the default, and `ZLIBNG` points at a zlib-ng build directory containing the compatibility headers and `libz.a`. The objects are rebuilt when the choice changes.
 
-From the SuCor root, with a zlib-ng checkout at `../zlib-ng`, CMake and Python with NumPy installed, run
+To compare the two on Linux, with a zlib-ng checkout at `../zlib-ng`, CMake and Python with NumPy installed, run
 
 ```bash
 cmake -S ../zlib-ng -B build/zlib-ng -DZLIB_COMPAT=ON -DBUILD_SHARED_LIBS=OFF
 cmake --build build/zlib-ng
-make B=build/system CLI=build/system/sucor
+make B=build/system CLI=build/system/sucor ZLIB=-lz
 make B=build/compat CLI=build/compat/sucor ZLIBNG=build/zlib-ng
 test/fetch.sh quick
 python3 test/bench_cli.py quick build/system/sucor build/compat/sucor --threads 16
 ```
 
-On Linux and macOS, the script alternates build order and reports median elapsed time and maximum peak RSS over three runs per build by default. Timing includes paired `--eddy` file I/O. After each run it checks output filenames and SHA-256 hashes, decompressing gzip files first. Use the same SIMD setting for both builds. For the larger comparison, substitute `dwi` for `quick` in both commands.
+On macOS, skip the two CMake commands and omit `ZLIBNG=build/zlib-ng`. On Linux and macOS, the script alternates build order and reports median elapsed time and maximum peak RSS over three runs per build by default. Timing includes paired `--eddy` file I/O. After each run it checks output filenames and SHA-256 hashes, decompressing gzip files first. Use the same SIMD setting for both builds. For the larger comparison, substitute `dwi` for `quick` in both commands.
 
-### Historical measurements
+### Performance on Apple M4 Pro
 
-The following project measurements predate the current SIMD changes, including the eight-lane AVX2 eddy kernels. They provide context for Mac and browser performance. Rerun the benchmark above for the current native build.
+We ran paired `--eddy` correction on the [DiffusionBench](https://github.com/neurolabusc/DiffusionBench) `dwi` dataset (PA then AP, each 140 × 140 × 81 × 102) on macOS 27.3 with 48 GiB of RAM. The tables show median elapsed time and maximum memory use over three runs per configuration (five for the native program). RSS is the resident set size of the process. Memory figures use decimal GB.
 
-M4 Pro, `dwi` of [DiffusionBench](https://github.com/neurolabusc/DiffusionBench): two series of 140 x 140 x 81 x 102, with `--eddy`.
+The command-line timings include startup, reading compressed NIfTI files and writing compressed outputs. We used `make release` (Apple Clang 21, arm64, zlib-ng) and DIPY's `dipy_correct_sucor` at `eb5a21688` (Python 3.13).
 
-| Program | Time | Peak memory |
-|---|---|---|
-| sucor, 6 threads | 3.6 s | 2.1 GB |
-| sucor, 14 threads | 2.5 s | 2.0 GB |
-| sucor, WebAssembly, 1 thread (without files) | 21 s | 1.3 GB |
-| sucor, WebAssembly, 8 threads (without files) | 3.8 s | 1.4 GB |
-| DIPY, 6 threads | 25.0 s | 6.6 GB |
-| DIPY, 14 threads | 21.9 s | 6.5 GB |
-| FSL `topup` + `eddy_metal`, as reported by DiffusionBench | 956 s | |
+| Program | Threads | End-to-end time | Peak RSS |
+|---|---:|---:|---:|
+| Native SuCor | 6 | 2.85 s | 1.98 GB |
+| Native SuCor | 14 | 1.92 s | 1.91 GB |
+| DIPY | 6 | 25.45 s | 6.58 GB |
+| DIPY | 14 | 22.11 s | 6.51 GB |
+
+For comparison, the separate DiffusionBench run of FSL `topup` + `eddy_metal` took 956 s.
+
+We timed the WebAssembly `correct()` call in Node.js 26.13 with both images in memory. Peak Node.js RSS includes input loading, JavaScript arrays and the WASM heap. These runs predate the gain fix and the latest kernel changes.
+
+| WebAssembly threads | In-memory time | Peak Node.js RSS | Peak WASM heap |
+|---:|---:|---:|---:|
+| 1 | 17.96 s | 4.06 GB | 1.18 GB |
+| 8 | 3.28 s | 4.24 GB | 1.36 GB |
 
 ## Library
 
@@ -60,17 +88,19 @@ M4 Pro, `dwi` of [DiffusionBench](https://github.com/neurolabusc/DiffusionBench)
 
 For the browser, `make wasm` fills `build/wasm`; `sucor.js` describes the one function it exports, and `worker.js` runs it off the main thread. `make wasm THREADS=1` needs a cross-origin isolated page.
 
-With Emscripten installed, run `npm pack` to build both variants. Install the resulting tarball in your application with `npm install /path/to/niivue-sucor-0.2.0.tgz`. Use a module worker for large images.
+With Emscripten installed, run `npm pack` to build both variants. Install the resulting tarball in your application with `npm install /path/to/dipy-sucor-0.2.0.tgz`. Use a module worker for large images.
 
 ```js
-import { correct } from "@niivue/sucor"
+import { correct } from "@dipy/sucor"
 // dim is [x, y, z], affine is a row-major 4 x 4 matrix in mm.
 const result = await correct({ dim, affine, peAxis: 1, plus: { data: pa }, minus: { data: ap } })
 ```
 
+`plus` and `minus` name the first and second scan in input order, not the sign of their phase encoding, and the field is relative to `plus`.
+
 For one DWI, pass `plus: { data, nt }` and `eddy: { plus: { bvals, bvecs } }`. Omit `minus` for motion and eddy correction alone. Supply `minus: { data: reverseB0 }` to estimate the field from the low-b mean and one opposite reference. Both forms return `plus`, `bvecsPlus` and `affines` (N × 16). For two DWIs include `minus.nt` and `eddy.minus` as well.
 
-Pass typed arrays in NIfTI order. Import from `@niivue/sucor/threaded` for multiple threads and set `threads` in the job. Each entry also exports a worker at its `/worker.js` subpath. Serve the worker, JS and WASM files together. Budget for the input and float32 output arrays in addition to the WASM heap.
+Pass typed arrays in NIfTI order. Import from `@dipy/sucor/threaded` for multiple threads and set `threads` in the job. Each entry also exports a worker at its `/worker.js` subpath. Serve the worker, JS and WASM files together. Budget for the input and float32 output arrays in addition to the WASM heap.
 
 `make WEBGPU=1 WGPU=<folder of wgpu-native>` adds `--device webgpu`. This experimental native backend handles Stage 4.
 
@@ -87,9 +117,10 @@ The native unit tests, sanitizer targets and Node tests need no datasets. Build 
 | `benchmark/ref/env/bin/python test/envelope.py [eddy] quick` | the whole pipeline against the spread of DIPY's own results |
 | `benchmark/ref/env/bin/python test/cli.py` | files, sidecars and options against DIPY's workflows |
 
-The last three need a local DIPY clone containing commit `eb5a21688` and a Python 3.12+ virtual environment with DIPY's build and runtime dependencies. Run these commands from the SuCor root, replacing `../dipy` with your clone's path.
+The last three need a local DIPY clone containing commit `93ce41b62` and a Python 3.12+ virtual environment with DIPY's build and runtime dependencies. Run these commands from the SuCor root, replacing `../dipy` with your clone's path.
 
 ```bash
+git -C ../dipy fetch https://github.com/dipy/dipy.git 93ce41b625124f2f2379695b0bd3b6f9ae8700ea
 python3 -m venv .venv
 .venv/bin/python -m pip install -r ../dipy/requirements/build.txt -r ../dipy/requirements/default.txt
 test/reference.sh ../dipy .venv
@@ -113,7 +144,7 @@ After numerical changes, repeat the stage and pipeline checks with the pinned re
 make all build/libsucor.so
 P=benchmark/ref/env/bin/python
 "$P" test/parity.py quick dwi
-"$P" test/parity.py uncertainty quick
+"$P" test/parity.py uncertainty quick dwi
 "$P" test/parity.py eddy quick dwi
 "$P" test/envelope.py quick
 "$P" test/envelope.py eddy quick
@@ -122,11 +153,17 @@ P=benchmark/ref/env/bin/python
 
 ### Remaining coverage gaps
 
-- Repeat the native suite on ARM64, rerun `make wasm-test` and `test/browser.html`, and run the full `test/parity.py uncertainty dwi` comparison on the current revision.
 - Add real acquisitions with phase encoding along `i` and `k`. Real-data checks cover `j` only.
 - Compare WebAssembly eddy output directly with DIPY. The existing comparison uses the native C program.
-- Exercise the browser worker in Firefox and Safari. Browser WebGPU remains untested. The native WebGPU target alone cannot establish browser coverage.
+- Run the demo in the Safari application. We checked Chrome. An external reviewer reports that paired correction completes in Playwright's WebKit and Firefox.
+- Run the threaded build in a browser. The packed module is tested in Node, while `test/browser.html` and the demo use one thread.
+- Convert DICOM files successfully in the browser demo.
+- Run the current tree natively on x86-64 with AVX2, on Apple M1 (which lacks SME) and in the CI workflow.
+- `test/envelope.py eddy dwi` fails its motion check: ratio 1.49 against a limit of 1.25, also before the ARM64 optimization. An external reviewer measured 0.00112 mm RMS between C and DIPY on identical input, and found that unperturbed DIPY exceeds the same limit against its perturbed runs.
+- Browser WebGPU remains untested. The native WebGPU target alone cannot establish browser coverage.
 
 ## Reference
 
-[SUCORREF] S. Chigurupati and E. Garyfallidis, "[SuCor: Susceptibility Distortion Correction via Parameter-Free and Self-Regularized Optimal Transport](https://arxiv.org/abs/2603.16758)", arXiv:2603.16758, 2026.
+Sreekar Chigurupati and Eleftherios Garyfallidis. [SuCor: Susceptibility Distortion Correction via Parameter-Free and Self-Regularized Optimal Transport](https://arxiv.org/abs/2603.16758). arXiv:2603.16758, 2026.
+
+Eleftherios Garyfallidis et al. [DIPY, a library for the analysis of diffusion MRI data](https://doi.org/10.3389/fninf.2014.00008). *Frontiers in Neuroinformatics* 8, 2014.

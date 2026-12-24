@@ -69,7 +69,7 @@ export async function correct(job, progress = () => {}) {
         if (!vols.length || vols.some((v) => !Number.isInteger(v) || v < 0 || v >= (img.nt ?? 1))) throw new Error("no such b0 volume");
         for (const v of vols) {
           const h = series(img, v);
-          check(m._sw_add(s, side, ...h, 0, 1 / vols.length));
+          check(m._sw_add(s, side, ...h, 0, v === vols.at(-1) ? vols.length : 0));
           release(h[0]);
         }
       });

@@ -11,7 +11,7 @@ D=$(cd "$1" && pwd); V=$(cd "$2" && pwd)
 R=$(cd "$(dirname "$0")/.." && pwd)/benchmark/ref
 mkdir -p "$R"; cd "$R"
 git init -q src
-git -C src fetch -q --depth=1 "$D" eb5a21688d0091e99b928af6b7c95ece727f1cbb
+git -C src fetch -q --depth=1 "$D" 93ce41b625124f2f2379695b0bd3b6f9ae8700ea
 git -C src checkout -q --detach FETCH_HEAD
 PATH=$V/bin:$PATH "$V/bin/python" -m pip install -q --upgrade --no-build-isolation --no-deps --target "$R/lib" "$R/src"
 "$V/bin/python" -m venv --without-pip env

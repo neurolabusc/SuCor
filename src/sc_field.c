@@ -20,6 +20,17 @@ sc_status sc_geom_init(sc_geom *g, const int dim[3], const double vox[3], int pe
 	return SC_OK;
 }
 
+// NumPy averages unscaled float32 b0s in float32. Divide only on the last volume.
+void sc_add_b0(const sc_series *s, size_t nv, const double *v, double *sum, int count) {
+	if (s->datatype == 16 && s->slope == 1 && s->inter == 0) {
+		if (count > 1) for (size_t i = 0; i < nv; i++) sum[i] = ((float)sum[i] + (float)v[i]) / count;
+		else for (size_t i = 0; i < nv; i++) sum[i] = (float)sum[i] + (float)v[i];
+	} else {
+		if (count > 1) for (size_t i = 0; i < nv; i++) sum[i] = (sum[i] + v[i]) / count;
+		else for (size_t i = 0; i < nv; i++) sum[i] += v[i];
+	}
+}
+
 void sc_opts_default(sc_opts *o) { *o = (sc_opts){ 1.5, 1, 1, 1, 1.0, 0 }; }
 
 void sc_result_free(sc_result *r) {
@@ -87,7 +98,7 @@ static sc_status align(const sc_geom *g, const double *a, const double *b, sc_po
 			for (int k = 0; k < g->d[2]; k++, q++)
 				if (ac[q] > thr) { c[0] += i; c[1] += j; c[2] += k; n++; }
 	for (int i = 0; i < 3; i++) center[g->ax[i]] = (n ? c[i] / (double)n : (g->d[i] - 1) / 2.0) * g->vox[i];
-	const sc_fluid_opts o = { sc_schedule, 2, 0.0, 0.9, 15, 4, 0, center, 0 };
+	const sc_fluid_opts o = { sc_schedule, 2, 0.0, 0.9, 15, 4, 0, center, 0, 2 };
 	const sc_status st = isnan(thr) ? SC_ERR_MEM : sc_fluid(g, ac, bc, f, &o, pool, r->A, NULL);
 	free(buf);
 	if (st) return st;
@@ -104,16 +115,18 @@ static sc_status align(const sc_geom *g, const double *a, const double *b, sc_po
 
 // ---------------------------------------------------------------- Stages 2-4
 
-static sc_status estimate(const sc_geom *g, const double *a, const double *b, const sc_opts *o, sc_pool *pool, double *field) {
+static sc_status estimate(const sc_geom *g, const double *a, const double *b, const sc_opts *o, sc_pool *pool, double *field, int nifti_inputs) {
 	double *buf = SC_NEW(double, 3 * g->nv);
 	unsigned char *valid = SC_NEW(unsigned char, g->nline);
 	sc_status st = SC_ERR_MEM;
 	if (buf && valid) {
 		double *ac = buf, *bc = buf + g->nv, *f0 = bc + g->nv;
 		for (size_t i = 0; i < g->nv; i++) { ac[i] = sc_max(a[i], 0); bc[i] = sc_max(b[i], 0); }
-		st = sc_column_ot((int)g->nline, g->d[2], ac, bc, pool, f0, valid);
+		// moveaxis(..., pe, -1).reshape(-1, n) leaves strided lines only for C-order PE=i.
+		const int contiguous = g->ax[2] == 0 ? nifti_inputs : 2;
+		st = sc_column_ot((int)g->nline, g->d[2], ac, bc, contiguous, pool, f0, valid);
 		if (!st) st = sc_charbonnier(f0, valid, g->d, o->tau, pool, field);
-		const sc_fluid_opts fo = { sc_schedule, 4, 1.0, 0.95, 15, 4, 1, NULL, o->gpu };
+		const sc_fluid_opts fo = { sc_schedule, 4, 1.0, 0.95, 15, 4, 1, NULL, o->gpu, nifti_inputs };
 		if (!st && o->refine)
 			st = sc_fluid(g, ac, bc, field, &fo, pool, NULL, NULL);
 	}
@@ -124,7 +137,7 @@ static sc_status estimate(const sc_geom *g, const double *a, const double *b, co
 
 // ---------------------------------------------------------------- Stage 1
 
-sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_opts *o, sc_pool *pool, double *log_gain, double *rms) {
+sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_opts *o, sc_pool *pool, double *log_gain, double *rms, int nifti_inputs) {
 	int dim[3], cd[3];
 	double vox[3], sig[3];
 	sc_geom h;
@@ -137,9 +150,9 @@ sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_o
 	sc_status st = SC_ERR_MEM;
 	if (!buf || !m) goto done;
 	double *ca = buf, *cb = ca + h.nv, *f = cb + h.nv, *lr = f + h.nv, *den = lr + h.nv, *tmp = den + h.nv;
-	sc_block_mean_d(a, g->d, 2, ca, pool);
-	sc_block_mean_d(b, g->d, 2, cb, pool);
-	if ((st = estimate(&h, ca, cb, o, pool, f))) goto done;
+	sc_block_mean_d(a, g, 2, nifti_inputs > 0, ca, pool);
+	sc_block_mean_d(b, g, 2, nifti_inputs == 2, cb, pool);
+	if ((st = estimate(&h, ca, cb, o, pool, f, nifti_inputs))) goto done;
 	st = SC_ERR_MEM;
 	if (!sc_pullback(&h, ca, f, 1, 0, ca, pool) || !sc_pullback(&h, cb, f, -1, 0, cb, pool)) goto done;
 	for (size_t i = 0; i < h.nv; i++) tmp[i] = 0.5 * (ca[i] + cb[i]);
@@ -173,39 +186,46 @@ done:
 	return st;
 }
 
-static int usable(const double *v, size_t n) {
-	double top = 0;
+static double positive_signal(const double *v, size_t n) {
+	double sum = 0;
 	for (size_t i = 0; i < n; i++) {
 		if (!isfinite(v[i])) return 0;
-		if (v[i] > top) top = v[i];
+		sum += sc_max(v[i], 0);
 	}
-	return top > 0;
+	return sum;
 }
 
 sc_status sc_estimate(const sc_geom *g, const double *plus, const double *minus, const sc_opts *o, sc_pool *pool, sc_result *r) {
 	const size_t nv = g->nv, bytes = nv * sizeof(double);
 	memset(r, 0, sizeof(*r));
 	if (!(o->field_scale > 0 && isfinite(o->field_scale))) return SC_ERR_ARG;
-	if (!usable(plus, nv) || !usable(minus, nv)) return SC_ERR_DATA;
+	const double sa = positive_signal(plus, nv), sb = positive_signal(minus, nv);
+	if (!sa || !sb) return SC_ERR_DATA;
+	// DIPY PR #4393: match total positive signal before fitting motion or distortion.
+	const double ratio = o->gain ? sa / sb : 1;
+	if (!(ratio > 0 && isfinite(ratio))) return SC_ERR_DATA;
 	sc_status st = SC_ERR_MEM;
 	double *buf = SC_NEW(double, 3 * nv);
 	r->field = SC_NEW(double, nv);
 	if (!buf || !r->field) goto fail;
 	double *a = buf, *b = a + nv, *lg = b + nv;
 	memcpy(a, plus, bytes);
-	memcpy(b, minus, bytes);
+	if (ratio == 1) memcpy(b, minus, bytes);
+	else for (size_t i = 0; i < nv; i++) b[i] = minus[i] * ratio;
 	if (o->align) {
-		if ((st = align(g, plus, minus, pool, r))) goto fail;
+		if ((st = align(g, a, b, pool, r))) goto fail;
 		if (r->moved && (st = sc_minus_to_plus(g, r->A, b, pool))) goto fail;
 	}
+	// Resampling and gain correction create C-order arrays in DIPY.
+	const int nifti_inputs = r->moved ? 1 : 2;
 	if (o->gain) {
-		if ((st = sc_gain(g, a, b, o, pool, lg, &r->rms_log_gain))) goto fail;
+		if ((st = sc_gain(g, a, b, o, pool, lg, &r->rms_log_gain, nifti_inputs))) goto fail;
 		for (size_t i = 0; i < nv; i++) {
 			a[i] *= exp(-0.5 * lg[i]);
 			b[i] *= exp(0.5 * lg[i]);
 		}
 	}
-	if ((st = estimate(g, a, b, o, pool, r->field))) goto fail;
+	if ((st = estimate(g, a, b, o, pool, r->field, o->gain ? 0 : nifti_inputs))) goto fail;
 	st = SC_ERR_MEM;
 	if (o->field_scale != 1) {
 		r->field_unscaled = SC_NEW(double, nv);

@@ -4,13 +4,13 @@ SuCor is BSD-3-Clause, see `LICENSE`. No FSL or SPM source was read; FSL was onl
 
 | Files | Origin | Licence |
 |---|---|---|
-| `src/sc_*.c`, `src/sucor.c` | port of `dipy.align.sucor`, `dipy.align.sucor_eddy` and `dipy.workflows.align`, [DIPY](https://dipy.org) `eb5a21688` | BSD-3-Clause, Copyright (c) 2008-2026, dipy developers |
+| `src/sc_*.c`, `src/sucor.c` | port of `dipy.align.sucor`, `dipy.align.sucor_eddy` and `dipy.workflows.align`, [DIPY](https://dipy.org) `93ce41b62` | BSD-3-Clause, Copyright (c) 2008-2026, dipy developers |
 | `src/sucor_kernels.wgsl` | DIPY, unchanged but for a comment | BSD-3-Clause, as above |
 | `src/sc_eddy.c` (`gp_fit` and its helpers) | follows the algorithm of L-BFGS-B 3.0, as in SciPy, by C. Zhu, R. Byrd, J. Nocedal and J. L. Morales, with the line search of J. J. Moré and D. J. Thuente | BSD-3-Clause |
 | `src/fft.c` (index map) | `stc.c` of [niimath](https://github.com/rordenlab/niimath) | BSD-2-Clause, Copyright (c) 2020, Chris Rorden's Lab |
 | `src/nifti_io.c`, `src/nifti_io.h` | niftilib and znzlib, condensed by [niimath](https://github.com/rordenlab/niimath), with a changed lookup of image files; by R. W. Cox, M. Jenkinson, R. Reynolds, C. Rorden | public domain |
 
-Linked, not included: zlib (zlib licence); with `WEBGPU=1`, wgpu-native (MIT or Apache-2.0) or emdawnwebgpu (BSD-3-Clause).
+Linked, not included: zlib, or on macOS zlib-ng (zlib licence); with `WEBGPU=1`, wgpu-native (MIT or Apache-2.0) or emdawnwebgpu (BSD-3-Clause).
 
 ## niimath licence, for the index map of `src/fft.c`
 

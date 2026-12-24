@@ -84,19 +84,22 @@ int sc_cholesky(double *A, int n) {
 #ifdef SC_AVX2
 	if (sc_avx2()) return cholesky_avx2(A, n);
 #endif
-	for (int j = 0; j < n; j++) {
-		double *Lj = A + (size_t)j * (size_t)n;
-		for (int i = 0; i < j; i++) {
-			const double *Li = A + (size_t)i * (size_t)n;
-			double s = Lj[i];
-			for (int k = 0; k < i; k++) s -= Lj[k] * Li[k];
-			Lj[i] = s / Li[i];
+	// L^t grows in the upper triangle, where updates run along rows. Each element meets
+	// its subtractions in the order of the usual dot product: the same bits.
+	const size_t N = (size_t)n;
+	for (int i = 0; i < n; i++) for (int j = 0; j < i; j++) A[(size_t)j * N + (size_t)i] = A[(size_t)i * N + (size_t)j];
+	for (int k = 0; k < n; k++) {
+		double *restrict U = A + (size_t)k * N;
+		if (!(U[k] > 0)) return 0;
+		U[k] = sqrt(U[k]);
+		for (int j = k + 1; j < n; j++) U[j] /= U[k];
+		for (int i = k + 1; i < n; i++) {
+			double *restrict Ai = A + (size_t)i * N;
+			const double f = U[i];
+			for (int j = i; j < n; j++) Ai[j] -= f * U[j];
 		}
-		double s = Lj[j];
-		for (int k = 0; k < j; k++) s -= Lj[k] * Lj[k];
-		if (!(s > 0)) return 0;
-		Lj[j] = sqrt(s);
 	}
+	for (int i = 0; i < n; i++) for (int j = 0; j < i; j++) A[(size_t)i * N + (size_t)j] = A[(size_t)j * N + (size_t)i];
 	return 1;
 }
 
@@ -118,12 +121,13 @@ void sc_chol_inverse(const double *L, int n, double *inv) {
 		for (int j = 0; j <= i; j++) Ti[j] /= Li[i];
 	}
 	for (int i = 0; i < n; i++) {
-		double *Oi = inv + (size_t)i * N;
+		double *restrict Oi = inv + (size_t)i * N;
 		// rows above i are finished and no longer hold T; column i of T lives in rows >= i
-		for (int j = 0; j <= i; j++) {
-			double s = 0;
-			for (int k = i; k < n; k++) s += inv[(size_t)k * N + (size_t)i] * (k == i ? Oi[j] : inv[(size_t)k * N + (size_t)j]);
-			Oi[j] = s;
+		const double t = Oi[i];
+		for (int j = 0; j <= i; j++) Oi[j] *= t;
+		for (int k = i + 1; k < n; k++) {
+			const double *restrict Tk = inv + (size_t)k * N, f = Tk[i];
+			for (int j = 0; j <= i; j++) Oi[j] += f * Tk[j];
 		}
 	}
 	for (int i = 0; i < n; i++)

@@ -91,6 +91,125 @@ SC_AVX2_FN static void store_f_avx2(const sc_geom *g, const float *v, float *out
 		}
 	}
 }
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+static inline void transpose4x4_f32(float32x4_t *r0, float32x4_t *r1, float32x4_t *r2, float32x4_t *r3) {
+	const float32x4x2_t t0 = vtrnq_f32(*r0, *r1);
+	const float32x4x2_t t1 = vtrnq_f32(*r2, *r3);
+	*r0 = vcombine_f32(vget_low_f32(t0.val[0]), vget_low_f32(t1.val[0]));
+	*r1 = vcombine_f32(vget_low_f32(t0.val[1]), vget_low_f32(t1.val[1]));
+	*r2 = vcombine_f32(vget_high_f32(t0.val[0]), vget_high_f32(t1.val[0]));
+	*r3 = vcombine_f32(vget_high_f32(t0.val[1]), vget_high_f32(t1.val[1]));
+}
+
+static void load16_neon(const sc_series *s, size_t base, const sc_geom *g, float *out) {
+	const int nx = g->d[0], nz = g->d[1], ny = g->d[2];
+	const size_t stride = (size_t)nz * (size_t)ny;
+	const int unscaled = s->slope == 1.0 && s->inter == 0.0;
+	const int is_signed = s->datatype == 4;
+	const float64x2_t vm = vdupq_n_f64(s->slope), vb = vdupq_n_f64(s->inter);
+	for (int z = 0; z < nz; z++) {
+		const uint16_t *slice = (const uint16_t *)s->data + base + (size_t)z * g->fs[1];
+		int x = 0;
+		for (; x + 4 <= nx; x += 4) {
+			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
+			int y = 0;
+			for (; y + 4 <= ny; y += 4) {
+				float32x4_t row[4];
+				for (int r = 0; r < 4; r++) {
+					const uint16_t *p = slice + x + (size_t)(y + r) * (size_t)nx;
+					const float32x4_t f = is_signed ? vcvtq_f32_s32(vmovl_s16(vld1_s16((const int16_t *)p)))
+					                                : vcvtq_f32_u32(vmovl_u16(vld1_u16(p)));
+					if (unscaled) {
+						row[r] = f;
+					} else {
+						const float64x2_t lo = vaddq_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(f)), vm), vb);
+						const float64x2_t hi = vaddq_f64(vmulq_f64(vcvt_f64_f32(vget_high_f32(f)), vm), vb);
+						row[r] = vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi));
+					}
+				}
+				transpose4x4_f32(&row[0], &row[1], &row[2], &row[3]);
+				for (int r = 0; r < 4; r++) vst1q_f32(dst + (size_t)r * stride + y, row[r]);
+			}
+			for (; y < ny; y++)
+				for (int r = 0; r < 4; r++) {
+					const uint16_t u = slice[x + r + (size_t)y * (size_t)nx];
+					const double v = is_signed ? (double)(int16_t)u : (double)u;
+					dst[(size_t)r * stride + y] = (float)(v * s->slope + s->inter);
+				}
+		}
+		for (; x < nx; x++) {
+			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
+			for (int y = 0; y < ny; y++) {
+				const uint16_t u = slice[x + (size_t)y * (size_t)nx];
+				const double v = is_signed ? (double)(int16_t)u : (double)u;
+				dst[y] = (float)(v * s->slope + s->inter);
+			}
+		}
+	}
+}
+
+static void load32_neon(const sc_series *s, size_t base, const sc_geom *g, float *out) {
+	const int nx = g->d[0], nz = g->d[1], ny = g->d[2];
+	const size_t stride = (size_t)nz * (size_t)ny;
+	const int unscaled = s->slope == 1.0 && s->inter == 0.0;
+	const float64x2_t vm = vdupq_n_f64(s->slope), vb = vdupq_n_f64(s->inter);
+	for (int z = 0; z < nz; z++) {
+		const float *slice = (const float *)s->data + base + (size_t)z * g->fs[1];
+		int x = 0;
+		for (; x + 4 <= nx; x += 4) {
+			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
+			int y = 0;
+			for (; y + 4 <= ny; y += 4) {
+				float32x4_t row[4];
+				for (int r = 0; r < 4; r++) {
+					const float32x4_t f = vld1q_f32(slice + x + (size_t)(y + r) * (size_t)nx);
+					if (unscaled) {
+						row[r] = f;
+					} else {
+						const float64x2_t lo = vaddq_f64(vmulq_f64(vcvt_f64_f32(vget_low_f32(f)), vm), vb);
+						const float64x2_t hi = vaddq_f64(vmulq_f64(vcvt_f64_f32(vget_high_f32(f)), vm), vb);
+						row[r] = vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi));
+					}
+				}
+				transpose4x4_f32(&row[0], &row[1], &row[2], &row[3]);
+				for (int r = 0; r < 4; r++) vst1q_f32(dst + (size_t)r * stride + y, row[r]);
+			}
+			for (; y < ny; y++)
+				for (int r = 0; r < 4; r++)
+					dst[(size_t)r * stride + y] = (float)((double)slice[x + r + (size_t)y * (size_t)nx] * s->slope + s->inter);
+		}
+		for (; x < nx; x++) {
+			float *dst = out + (size_t)x * stride + (size_t)z * (size_t)ny;
+			for (int y = 0; y < ny; y++)
+				dst[y] = (float)((double)slice[x + (size_t)y * (size_t)nx] * s->slope + s->inter);
+		}
+	}
+}
+
+static void store_f_neon(const sc_geom *g, const float *v, float *out) {
+	const int nx = g->d[0], nz = g->d[1], ny = g->d[2];
+	const size_t stride = (size_t)nz * (size_t)ny, s1 = g->fs[1];
+	for (int z = 0; z < nz; z++) {
+		float *slice = out + (size_t)z * s1;
+		int x = 0;
+		for (; x + 4 <= nx; x += 4) {
+			const float *src = v + (size_t)x * stride + (size_t)z * (size_t)ny;
+			int y = 0;
+			for (; y + 4 <= ny; y += 4) {
+				float32x4_t row[4];
+				for (int r = 0; r < 4; r++) row[r] = vld1q_f32(src + (size_t)r * stride + y);
+				transpose4x4_f32(&row[0], &row[1], &row[2], &row[3]);
+				for (int r = 0; r < 4; r++) vst1q_f32(slice + x + (size_t)(y + r) * (size_t)nx, row[r]);
+			}
+			for (; y < ny; y++)
+				for (int r = 0; r < 4; r++) slice[x + r + (size_t)y * (size_t)nx] = src[(size_t)r * stride + y];
+		}
+		for (; x < nx; x++) {
+			const float *src = v + (size_t)x * stride + (size_t)z * (size_t)ny;
+			for (int y = 0; y < ny; y++) slice[x + (size_t)y * (size_t)nx] = src[y];
+		}
+	}
+}
 #endif
 
 int sc_datatype_bytes(int t) {

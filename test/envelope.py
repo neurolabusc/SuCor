@@ -21,12 +21,14 @@ from dipy.version import git_revision
 
 import data
 
-CACHE = pathlib.Path(__file__).parents[1] / "benchmark/envelope" / git_revision[:9]
+CACHE = pathlib.Path(__file__).parents[1] / "benchmark/envelope" / git_revision[:9] / "nifti"
 GATE = 1e-7
 
 
 def perturbed(v, seed, size):
-    return v * (1 + size * np.random.default_rng(seed).standard_normal(v.shape))
+    # Preserve the NIfTI strides. Changing order alone changes DIPY's block means.
+    noise = np.random.default_rng(seed).standard_normal(v.shape)
+    return np.multiply(v, 1 + size * noise, order="F" if v.flags.f_contiguous else "C")
 
 
 def dipy_field(job):

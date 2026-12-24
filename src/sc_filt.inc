@@ -4,22 +4,27 @@ typedef REAL NAME(two) __attribute__((vector_size(2 * sizeof(REAL))));
 static inline pair NAME(get2)(const REAL *p) { NAME(two) x; memcpy(&x, p, sizeof(x)); return __builtin_convertvector(x, pair); }
 static inline void NAME(put2)(REAL *p, pair v) { const NAME(two) x = __builtin_convertvector(v, NAME(two)); memcpy(p, &x, sizeof(x)); }
 
-// out[k] = w[0] a[0][k] + sum over j of w[j] (a[j][k] + b[j][k]), summed in double without FMA: the same bits as scipy.
+// out[k] = w[0] a[0][k] + sum over j of w[j] (a[j][k] + b[j][k]), outermost pairs first as in scipy.
 // Pairs of doubles, which SSE2 and Neon hold in one register: wider vectors spill with GCC.
 static void NAME(weigh)(REAL *restrict out, const REAL *const *a, const REAL *const *b, const double *w, int r, int m) {
 	int k = 0;
 	for (; k + 8 <= m; k += 8) { // sums stay in registers
 		pair s[4];
 		for (int q = 0; q < 4; q++) s[q] = NAME(get2)(a[0] + k + 2 * q) * w[0];
-		for (int j = 1; j <= r; j++) {
+		for (int j = r; j > 0; j--) {
 			const REAL *x = a[j] + k, *y = b[j] + k;
-			for (int q = 0; q < 4; q++) s[q] += (NAME(get2)(x + 2 * q) + NAME(get2)(y + 2 * q)) * w[j];
+			for (int q = 0; q < 4; q++) s[q] = v4_fma(s[q], NAME(get2)(x + 2 * q) + NAME(get2)(y + 2 * q), w[j]);
 		}
 		for (int q = 0; q < 4; q++) NAME(put2)(out + k + 2 * q, s[q]);
 	}
+	for (; k + 2 <= m; k += 2) {
+		pair s = NAME(get2)(a[0] + k) * w[0];
+		for (int j = r; j > 0; j--) s = v4_fma(s, NAME(get2)(a[j] + k) + NAME(get2)(b[j] + k), w[j]);
+		NAME(put2)(out + k, s);
+	}
 	for (; k < m; k++) {
 		double s = w[0] * (double)a[0][k];
-		for (int j = 1; j <= r; j++) s += w[j] * ((double)a[j][k] + (double)b[j][k]);
+		for (int j = r; j > 0; j--) s = v4_fma(s, w[j], (double)a[j][k] + (double)b[j][k]);
 		out[k] = (REAL)s;
 	}
 }
@@ -34,7 +39,7 @@ SC_AVX2_FN static void NAME(weigh_avx2)(REAL *restrict out, const REAL *const *a
 	for (; k + 16 <= m; k += 16) {
 		quad s[4];
 		for (int q = 0; q < 4; q++) s[q] = NAME(get4)(a[0] + k + 4 * q) * w[0];
-		for (int j = 1; j <= r; j++) {
+		for (int j = r; j > 0; j--) {
 			const REAL *x = a[j] + k, *y = b[j] + k;
 			for (int q = 0; q < 4; q++) s[q] += (NAME(get4)(x + 4 * q) + NAME(get4)(y + 4 * q)) * w[j];
 		}
@@ -42,19 +47,19 @@ SC_AVX2_FN static void NAME(weigh_avx2)(REAL *restrict out, const REAL *const *a
 	}
 	for (; k + 4 <= m; k += 4) {
 		quad s = NAME(get4)(a[0] + k) * w[0];
-		for (int j = 1; j <= r; j++) s += (NAME(get4)(a[j] + k) + NAME(get4)(b[j] + k)) * w[j];
+		for (int j = r; j > 0; j--) s += (NAME(get4)(a[j] + k) + NAME(get4)(b[j] + k)) * w[j];
 		NAME(put4)(out + k, s);
 	}
 	for (; k < m; k++) {
 		double s = w[0] * (double)a[0][k];
-		for (int j = 1; j <= r; j++) s += w[j] * ((double)a[j][k] + (double)b[j][k]);
+		for (int j = r; j > 0; j--) s += w[j] * ((double)a[j][k] + (double)b[j][k]);
 		out[k] = (REAL)s;
 	}
 }
 #endif
 
 typedef void (*NAME(weigher))(REAL *restrict, const REAL *const *, const REAL *const *, const double *, int, int);
-typedef struct { const REAL *src; REAL *dst; const double *w; int r, n, axis, border; size_t inner; NAME(weigher) weigh; double *umax; } NAME(gctx);
+typedef struct { const REAL *src; REAL *dst; const double *w; int r, n, axis, border, every, outer; size_t inner; NAME(weigher) weigh; double *umax; } NAME(gctx);
 
 static inline double NAME(row_max_abs)(const REAL *p, size_t n) {
 	double top = 0;
@@ -70,6 +75,7 @@ static void NAME(gauss_rows)(size_t i0, size_t i1, void *arg, void *ws) {
 	const REAL **a = (const REAL **)ws, **b = a + c->r + 1;
 	for (size_t u = i0; u < i1; u++) {
 		const size_t i = u % n, outer = u / n, seg = outer % nseg, blk = outer / nseg;
+		if (i % (size_t)c->every || blk % (size_t)c->outer) continue;
 		const size_t from = seg * SEG, base = blk * c->inner * n + from;
 		const size_t len = c->inner - from < SEG ? c->inner - from : SEG;
 		for (int j = 0; j <= c->r; j++) {
@@ -89,6 +95,7 @@ static void NAME(gauss_line)(size_t i0, size_t i1, void *arg, void *ws) {
 	REAL *pad = (REAL *)(b + r + 1);
 	for (int j = 0; j <= r; j++) { a[j] = pad + r - j; b[j] = pad + r + j; }
 	for (size_t u = i0; u < i1; u++) {
+		if (u % (size_t)c->outer) continue;
 		const REAL *s = c->src + u * (size_t)n;
 		memcpy(pad + r, s, (size_t)n * sizeof(REAL));
 		for (int j = 1; j <= r; j++) {
@@ -102,7 +109,7 @@ static void NAME(gauss_line)(size_t i0, size_t i1, void *arg, void *ws) {
 }
 
 // Two passes within each plane of axes 1 and 2 (in the given order), the plane in between kept in ws.
-typedef struct { NAME(gctx) first, second; size_t plane; int d1; double *pmax; } NAME(pctx);
+typedef struct { NAME(gctx) first, second; size_t plane; int d1, every; double *pmax; } NAME(pctx);
 static void NAME(in_plane)(const NAME(gctx) *c, int d1, void *ws) {
 	if (c->axis == 2) NAME(gauss_line)(0, (size_t)d1, (void *)c, ws);
 	else NAME(gauss_rows)(0, (size_t)c->n * ((c->inner + SEG - 1) / SEG), (void *)c, ws);
@@ -112,6 +119,7 @@ static void NAME(gauss_plane)(size_t i0, size_t i1, void *arg, void *ws) {
 	REAL *buf = (REAL *)ws;
 	void *rest = (char *)ws + ((c->plane * sizeof(REAL) + 63) & ~(size_t)63);
 	for (size_t i = i0; i < i1; i++) {
+		if (i % (size_t)c->every) continue;
 		NAME(gctx) x = c->first, y = c->second;
 		x.src += i * c->plane;
 		x.dst = buf;
@@ -123,7 +131,9 @@ static void NAME(gauss_plane)(size_t i0, size_t i1, void *arg, void *ws) {
 	}
 }
 
-static int NAME(gauss)(const REAL *v, REAL *out, REAL *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p, double *out_max) {
+// Only planes and lines at multiples of `every` along axes 0 and 1 are wanted; the others may hold anything.
+// `outer`: what a pass over the axis before left out. Enough for the orders of sc_geom.pos.
+static int NAME(gauss)(const REAL *v, REAL *out, REAL *tmp, const int d[3], const double sigma[3], const int order[3], int border, int every, sc_pool *p, double *out_max) {
 	int ax[3], np = 0;
 	for (int q = 0; q < 3; q++) if (sigma[order[q]] > 1e-15) ax[np++] = order[q];
 	// consecutive passes along axes 1 and 2 share a sweep: one write fewer, the same bits
@@ -142,7 +152,7 @@ static int NAME(gauss)(const REAL *v, REAL *out, REAL *tmp, const int d[3], cons
 		ok = ok && w[q];
 		const size_t inner = a == 2 ? 1 : a == 1 ? (size_t)d[2] : plane;
 		rows[q] = 2 * ((size_t)r + 1) * sizeof(REAL *) + (a == 2 ? sizeof(REAL) * (size_t)(d[2] + 2 * r) : 0); // pointers to them, a padded line
-		c[q] = (NAME(gctx)){ src, dst, w[q], r, d[a], a, border, inner, NAME(weigh), NULL };
+		c[q] = (NAME(gctx)){ src, dst, w[q], r, d[a], a, border, every, q && ax[q - 1] == a - 1 ? every : 1, inner, NAME(weigh), NULL };
 #ifdef SC_AVX2
 		if (sc_avx2()) c[q].weigh = NAME(weigh_avx2);
 #endif
@@ -155,7 +165,7 @@ static int NAME(gauss)(const REAL *v, REAL *out, REAL *tmp, const int d[3], cons
 		c[q].dst = dst;
 		if (q == fuse) {
 			double *pmax = is_last && out_max ? ((size_t)d[0] <= 1024 ? mbuf : SC_NEW(double, (size_t)d[0])) : NULL;
-			NAME(pctx) f = { c[q], c[q + 1], plane, d[1], pmax };
+			NAME(pctx) f = { c[q], c[q + 1], plane, d[1], q ? every : 1, pmax }; // a pass along axis 0 may follow: it reads all planes
 			f.second.dst = dst;
 			const size_t ws = ((plane * sizeof(REAL) + 63) & ~(size_t)63) + (rows[q] > rows[q + 1] ? rows[q] : rows[q + 1]);
 			ok = sc_parallel(p, (size_t)d[0], NAME(gauss_plane), &f, ws);
@@ -181,10 +191,14 @@ static int NAME(gauss)(const REAL *v, REAL *out, REAL *tmp, const int d[3], cons
 }
 
 int NAME(sc_gauss)(REAL *v, REAL *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p) {
-	return NAME(gauss)(v, v, tmp, d, sigma, order, border, p, NULL);
+	return NAME(gauss)(v, v, tmp, d, sigma, order, border, 1, p, NULL);
 }
 
-typedef struct { const REAL *v; REAL *out; const int *d, *o; int ss; } NAME(bctx);
+typedef struct { const REAL *v; REAL *out; const int *d, *o; int ss, axes[3]; } NAME(bctx);
+
+static inline REAL NAME(mean2)(const REAL *r, size_t x, size_t y, size_t z) {
+	return ((r[0] + r[z]) + (r[y] + r[y + z]) + (r[x] + r[x + z]) + (r[x + y] + r[x + y + z])) * (REAL)0.125;
+}
 
 static void NAME(block_mean_task)(size_t i0, size_t i1, void *arg, void *ws) {
 	const NAME(bctx) *bc = (const NAME(bctx) *)arg;
@@ -198,30 +212,20 @@ static void NAME(block_mean_task)(size_t i0, size_t i1, void *arg, void *ws) {
 		return;
 	}
 	if (ss == 2) {
-		const int full_j = d[1] / 2, full_k = d[2] / 2;
-		for (size_t i = i0; i < i1; i++) {
-			const int x0 = (int)(2 * i), x1 = x0 + 1 < d[0] ? x0 + 1 : d[0] - 1;
-			const REAL *p0 = v + (size_t)x0 * s0, *p1 = v + (size_t)x1 * s0;
-			REAL *dst = bc->out + i * os0;
+		// NumPy reduces contiguous pairs first, then adds those pairs in memory order.
+		const int *ax = bc->axes;
+		for (size_t i = i0; i < i1; i++)
 			for (int j = 0; j < o[1]; j++) {
-				const int y0 = 2 * j, y1 = j < full_j ? y0 + 1 : d[1] - 1;
-				const REAL *r00 = p0 + (size_t)y0 * s1, *r01 = p0 + (size_t)y1 * s1;
-				const REAL *r10 = p1 + (size_t)y0 * s1, *r11 = p1 + (size_t)y1 * s1;
-				REAL *od = dst + (size_t)j * os1;
-				for (int k = 0; k < full_k; k++) {
-					const int z0 = 2 * k, z1 = z0 + 1;
-					const double acc = (((((((double)r00[z0] + (double)r00[z1]) + (double)r01[z0]) + (double)r01[z1])
-					                     + (double)r10[z0]) + (double)r10[z1]) + (double)r11[z0]) + (double)r11[z1];
-					od[k] = (REAL)(acc * 0.125);
-				}
-				if (full_k < o[2]) {
-					const int z0 = 2 * full_k;
-					const double acc = (((((((double)r00[z0] + (double)r00[z0]) + (double)r01[z0]) + (double)r01[z0])
-					                     + (double)r10[z0]) + (double)r10[z0]) + (double)r11[z0]) + (double)r11[z0];
-					od[full_k] = (REAL)(acc * 0.125);
+				const size_t stride[3] = { 2 * i + 1 < (size_t)d[0] ? s0 : 0, 2 * j + 1 < d[1] ? s1 : 0, 1 };
+				const REAL *row = v + 2 * (i * s0 + (size_t)j * s1);
+				REAL *dst = bc->out + i * os0 + (size_t)j * os1;
+				const size_t x = stride[ax[0]], y = stride[ax[1]], z = stride[ax[2]];
+				for (int k = 0; k < d[2] / 2; k++) dst[k] = NAME(mean2)(row + 2 * k, x, y, z);
+				if (d[2] % 2) {
+					const size_t edge[3] = { stride[0], stride[1], 0 };
+					dst[d[2] / 2] = NAME(mean2)(row + d[2] - 1, edge[ax[0]], edge[ax[1]], edge[ax[2]]);
 				}
 			}
-		}
 		return;
 	}
 	const double inv = 1.0 / ((double)ss * ss * ss);
@@ -244,10 +248,11 @@ static void NAME(block_mean_task)(size_t i0, size_t i1, void *arg, void *ws) {
 }
 
 // Blocks past the end repeat the edge samples.
-void NAME(sc_block_mean)(const REAL *v, const int d[3], int ss, REAL *out, sc_pool *p) {
+void NAME(sc_block_mean)(const REAL *v, const sc_geom *g, int ss, int nifti, REAL *out, sc_pool *p) {
+	const int *d = g->d;
 	int o[3];
 	sc_block_dims(d, ss, o);
-	NAME(bctx) bc = { v, out, d, o, ss };
+	NAME(bctx) bc = { v, out, d, o, ss, { g->pos[nifti ? 2 : 0], g->pos[1], g->pos[nifti ? 0 : 2] } };
 	sc_parallel(p, (size_t)o[0], NAME(block_mean_task), &bc, 0);
 }
 
@@ -259,7 +264,7 @@ static void NAME(tri_planes)(size_t i0, size_t i1, void *arg, void *ws) {
 	const int *ka = c->t[2].i[0], *kb = c->t[2].i[1];
 	const double *kw = c->t[2].w;
 	const char *ko = c->t[2].out;
-	(void)ws;
+	double *r = (double *)ws; // the four rows around a line, combined
 	for (size_t i = i0; i < i1; i++) {
 		const double x1 = c->t[0].w[i], x0 = 1 - x1;
 		for (int j = 0; j < dd[1]; j++) {
@@ -270,14 +275,13 @@ static void NAME(tri_planes)(size_t i0, size_t i1, void *arg, void *ws) {
 			const REAL *p00 = ROW(0, 0), *p01 = ROW(0, 1), *p10 = ROW(1, 0), *p11 = ROW(1, 1);
 #undef ROW
 			const double w00 = x0 * y0, w01 = x0 * y1, w10 = x1 * y0, w11 = x1 * y1;
-			for (int k = 0; k < dd[2]; k++) {
-				if (ko[k]) { d[k] = (REAL)0; continue; }
-				const int a = ka[k], b = kb[k];
-				const double z1 = kw[k], z0 = 1 - z1;
-				const double r0 = w00 * (double)p00[a] + w01 * (double)p01[a] + w10 * (double)p10[a] + w11 * (double)p11[a];
-				const double r1 = w00 * (double)p00[b] + w01 * (double)p01[b] + w10 * (double)p10[b] + w11 * (double)p11[b];
-				d[k] = (REAL)(z0 * r0 + z1 * r1);
+			int q = 0;
+			for (; q + 2 <= sd[2]; q += 2) {
+				const pair s = NAME(get2)(p00 + q) * w00 + NAME(get2)(p01 + q) * w01 + NAME(get2)(p10 + q) * w10 + NAME(get2)(p11 + q) * w11;
+				memcpy(r + q, &s, sizeof(s));
 			}
+			for (; q < sd[2]; q++) r[q] = w00 * (double)p00[q] + w01 * (double)p01[q] + w10 * (double)p10[q] + w11 * (double)p11[q];
+			for (int k = 0; k < dd[2]; k++) d[k] = ko[k] ? (REAL)0 : (REAL)((1 - kw[k]) * r[ka[k]] + kw[k] * r[kb[k]]);
 		}
 	}
 }
@@ -289,8 +293,7 @@ SC_AVX2_FN static void NAME(tri_planes_avx2)(size_t i0, size_t i1, void *arg, vo
 	const int *ka = c->t[2].i[0], *kb = c->t[2].i[1];
 	const double *kw = c->t[2].w;
 	const char *ko = c->t[2].out;
-	double rbuf[512], *r = sn <= 512 ? rbuf : SC_NEW(double, (size_t)sn);
-	if (!r) { NAME(tri_planes)(i0, i1, arg, ws); return; }
+	double *r = (double *)ws;
 	const __m256d vone = _mm256_set1_pd(1.0);
 	for (size_t i = i0; i < i1; i++) {
 		const double x1 = c->t[0].w[i], x0 = 1 - x1;
@@ -324,25 +327,5 @@ SC_AVX2_FN static void NAME(tri_planes_avx2)(size_t i0, size_t i1, void *arg, vo
 			for (; k < dn; k++) d[k] = ko[k] ? (REAL)0 : (REAL)((1.0 - kw[k]) * r[ka[k]] + kw[k] * r[kb[k]]);
 		}
 	}
-	if (r != rbuf) free(r);
 }
 #endif
-
-int NAME(sc_upsample)(const REAL *v, const int cd[3], int ss, REAL *out, const int d[3], sc_pool *p) {
-	axis_table t[3];
-	int ok = tables(t, d);
-	for (int a = 0; ok && a < 3; a++)
-		for (int i = 0; i < d[a]; i++) {
-			double x = (i - 0.5 * (ss - 1)) / ss;
-			x = x < 0 ? 0 : x > cd[a] - 1 ? cd[a] - 1 : x;
-			table_set(&t[a], i, x, cd[a]);
-		}
-	NAME(tctx) c = { v, out, cd, d, t };
-#ifdef SC_AVX2
-	if (ok) ok = sc_parallel(p, (size_t)d[0], sc_avx2() ? NAME(tri_planes_avx2) : NAME(tri_planes), &c, 0);
-#else
-	if (ok) ok = sc_parallel(p, (size_t)d[0], NAME(tri_planes), &c, 0);
-#endif
-	tables_free(t);
-	return ok;
-}

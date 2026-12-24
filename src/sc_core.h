@@ -31,22 +31,23 @@ void sc_parallel_buf(sc_pool *p, size_t n, sc_task fn, void *arg, void *ws, size
 // ---- sc_filt.c
 enum { SC_NEAREST, SC_REFLECT };
 // Gaussian of a contiguous d[0] x d[1] x d[2] volume, positions visited in `order`.
-int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p);
+int sc_gauss_into_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, int every, sc_pool *p);
 int sc_gauss_into_max_f(const float *src, float *dst, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p, double *out_max);
 int sc_gauss_f(float *v, float *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p);
 int sc_gauss_d(double *v, double *tmp, const int d[3], const double sigma[3], const int order[3], int border, sc_pool *p);
 double sc_fwhm_sigma(double fwhm);
 void sc_block_dims(const int d[3], int ss, int o[3]);
-void sc_block_mean_f(const float *v, const int d[3], int ss, float *out, sc_pool *p);
-void sc_block_mean_d(const double *v, const int d[3], int ss, double *out, sc_pool *p);
+void sc_block_mean_f(const float *v, const sc_geom *g, int ss, int nifti, float *out, sc_pool *p);
+void sc_block_mean_d(const double *v, const sc_geom *g, int ss, int nifti, double *out, sc_pool *p);
 // Trilinear: block-mean grid back to d (edges extended), and scipy's zoom(v, 0.5, order=1).
-int sc_upsample_f(const float *v, const int cd[3], int ss, float *out, const int d[3], sc_pool *p);
+void sc_upsample_f(const float *v, const int cd[3], int ss, float *out, const sc_geom *g, sc_pool *p);
 int sc_upsample_d(const double *v, const int cd[3], int ss, double *out, const int d[3], sc_pool *p);
 void sc_half_dims(const int d[3], int o[3]);
 int sc_half_f(const float *v, const int d[3], float *out);
 // Cubic B-spline out(x) = v(M x), M 3 x 4 in positions. zero: 0 outside, else edge values.
 int sc_spline_affine(const double *v, const int d[3], const double M[12], int zero, double *out, sc_pool *p);
 int sc_erode(unsigned char *m, const int d[3], int iterations);
+double sc_mad_sd_f(double *x, size_t n, sc_pool *p);
 double sc_mad_sd(double *x, size_t n, sc_pool *p); // normal-scaled; overwrites x
 double sc_percentile(double *x, size_t n, double q);
 
@@ -78,7 +79,7 @@ int sc_irfft3_filter(const sc_fft *f, const double *sre, const double *sim, sc_s
 // ---- sc_ot.c, sc_charb.c
 void sc_edge_field(const double *u, int n, double *ue);
 void sc_cdf_line(const double *rho, int n, double *cdf);
-sc_status sc_column_ot(int nline, int n, const double *a, const double *b, sc_pool *p, double *field, unsigned char *valid);
+sc_status sc_column_ot(int nline, int n, const double *a, const double *b, int contiguous, sc_pool *p, double *field, unsigned char *valid);
 double sc_cross_grad_sd_f(const float *u, const int d[3], double *tmp, sc_pool *p);
 double sc_cross_grad_sd_d(const double *u, const int d[3], double *tmp, sc_pool *p);
 sc_status sc_charbonnier(const double *f0, const unsigned char *valid, const int d[3], double tau, sc_pool *p, double *u);
@@ -92,6 +93,7 @@ typedef struct {
 	int patience, max_scale, project;
 	const double *center; // image axes, mm: also estimate motion (Stage 0)
 	int gpu;
+	int nifti_inputs; // leading images still in NIfTI order in DIPY (0, 1 or 2)
 } sc_fluid_opts;
 sc_status sc_fluid(const sc_geom *g, const double *a, const double *b, double *field, const sc_fluid_opts *o,
                    sc_pool *p, double A[16], int *nit);
@@ -109,9 +111,10 @@ typedef struct {
 int sc_gpu_level(const int d[3], const float *cdf, float *u, const sc_gpu_params *o, int *nit);
 
 // ---- sc_field.c
+void sc_add_b0(const sc_series *s, size_t nv, const double *v, double *sum, int count);
 void sc_pos_affine(const sc_geom *g, const double A[16], const double left[3], const double right[3], double M[16]);
 
-sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_opts *o, sc_pool *pool, double *log_gain, double *rms);
+sc_status sc_gain(const sc_geom *g, const double *a, const double *b, const sc_opts *o, sc_pool *pool, double *log_gain, double *rms, int nifti_inputs);
 double *sc_minus_field(const sc_geom *g, const double A[16], const double *field, sc_pool *pool);
 
 // ---- sc_apply.c

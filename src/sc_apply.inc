@@ -25,6 +25,11 @@ void NAME(sc_load)(const sc_series *s, int vol, const sc_geom *g, REAL *out) {
 			load16(s, base, g, (float *)out);
 			return;
 		}
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+		if (sizeof(REAL) == sizeof(float) && s2 == (size_t)d0) {
+			if (s->datatype == 4 || s->datatype == 512) { load16_neon(s, base, g, (float *)out); return; }
+			if (s->datatype == 16) { load32_neon(s, base, g, (float *)out); return; }
+		}
 #endif
 #define TILED(code, T) case code: { \
 		const T *data = (const T *)s->data + base; \
@@ -60,6 +65,11 @@ void NAME(sc_store)(const sc_geom *g, const REAL *v, float *out) {
 #ifdef SC_AVX2
 		if (sizeof(REAL) == sizeof(float) && s2 == (size_t)d0 && sc_avx2()) {
 			store_f_avx2(g, (const float *)v, out);
+			return;
+		}
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+		if (sizeof(REAL) == sizeof(float) && s2 == (size_t)d0) {
+			store_f_neon(g, (const float *)v, out);
 			return;
 		}
 #endif

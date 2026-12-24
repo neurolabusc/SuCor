@@ -1,7 +1,7 @@
 // sc_ot.c -- Stage 2, column-wise optimal transport.
 //
 // Where a cumulative sum is flat, rounding decides which end of the flat
-// stretch a query returns. Matching DIPY there takes its exact arithmetic: numpy's pairwise
+// stretch a query returns. Matching DIPY there takes its exact arithmetic: NumPy's layout-dependent
 // sums and no fused multiply-add (the Makefile turns contraction off).
 #include "sc_core.h"
 
@@ -80,14 +80,23 @@ typedef struct {
 	const double *a, *b;
 	double *ma, *mb, *field;
 	const unsigned char *valid;
+	int contiguous;
 } ot_ctx;
+
+// NumPy uses a sequential sum when the PE samples are strided.
+static double mass_sum(const double *a, int n, int contiguous) {
+	if (contiguous) return pairwise_sum(a, n);
+	double s = 0;
+	for (int i = 0; i < n; i++) s += a[i];
+	return s;
+}
 
 static void mass_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const ot_ctx *c = (const ot_ctx *)arg;
 	(void)ws;
 	for (size_t i = i0; i < i1; i++) {
-		c->ma[i] = pairwise_sum(c->a + i * (size_t)c->n, c->n);
-		c->mb[i] = pairwise_sum(c->b + i * (size_t)c->n, c->n);
+		c->ma[i] = mass_sum(c->a + i * (size_t)c->n, c->n, c->contiguous > 0);
+		c->mb[i] = mass_sum(c->b + i * (size_t)c->n, c->n, c->contiguous > 1);
 	}
 }
 
@@ -127,11 +136,11 @@ static void ot_task(size_t i0, size_t i1, void *arg, void *ws) {
 	}
 }
 
-sc_status sc_column_ot(int nline, int n, const double *a, const double *b, sc_pool *p, double *field, unsigned char *valid) {
+sc_status sc_column_ot(int nline, int n, const double *a, const double *b, int contiguous, sc_pool *p, double *field, unsigned char *valid) {
 	const size_t N = (size_t)nline;
 	double *buf = SC_NEW(double, 3 * N);
 	if (!buf) return SC_ERR_MEM;
-	ot_ctx c = { n, a, b, buf, buf + N, field, valid };
+	ot_ctx c = { n, a, b, buf, buf + N, field, valid, contiguous };
 	double *mass = buf + 2 * N;
 	sc_parallel(p, N, mass_task, &c, 0);
 

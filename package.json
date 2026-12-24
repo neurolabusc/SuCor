@@ -1,7 +1,7 @@
 {
-  "name": "@niivue/sucor",
+  "name": "@dipy/sucor",
   "version": "0.2.0",
-  "description": "Susceptibility, eddy-current and motion correction for echo-planar MRI using WebAssembly",
+  "description": "WebAssembly port of DIPY's Python implementation of SuCor for susceptibility, eddy-current and motion correction in MRI",
   "license": "BSD-3-Clause",
   "repository": {
     "type": "git",

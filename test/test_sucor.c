@@ -67,6 +67,12 @@ static void boundary_tests(void) {
 	check("singleton PE, fused Gaussian", !sc_gauss_f(x, tmp, d, both, order, SC_REFLECT, NULL) ||
 	      !sc_gauss_f(y, tmp, d, rows, order, SC_REFLECT, NULL) || memcmp(x, y, sizeof(x)), 0);
 
+	const sc_series b0 = { NULL, 16, 1, 0, 3 };
+	double sum = 0;
+	const double values[] = { 256, 0x1p-16, 1 };
+	for (int i = 0; i < 3; i++) sc_add_b0(&b0, 1, values + i, &sum, i == 2 ? 3 : 0);
+	check("float32 b0 mean", fabs(sum - 257.0f / 3), 0);
+
 	// A float32 absolute coordinate rounds this subvoxel displacement to zero.
 	enum { N = 2 * 2 * 136 };
 	const int shape[3] = { 2, 136, 2 };
@@ -104,7 +110,7 @@ static void suite(void) {
 	for (size_t i = 0; i < nv; i++) { a[i] = rint(a[i] + 4 * noise(&seed)); b[i] = rint(b[i] + 4 * noise(&seed)); }
 	// Stage 2 decides ties by the last bit, so it must give the same bits everywhere
 	unsigned char *valid = SC_NEW(unsigned char, g.nline);
-	sc_column_ot((int)g.nline, g.d[2], a, b, four, t, valid);
+	sc_column_ot((int)g.nline, g.d[2], a, b, 2, four, t, valid);
 	uint64_t hash = 14695981039346656037u;
 	for (size_t i = 0; i < nv; i++) { uint64_t bits; memcpy(&bits, t + i, 8); hash = (hash ^ bits) * 1099511628211u; }
 	printf("       Stage 2 hash %016llx\n", (unsigned long long)hash);
@@ -118,9 +124,9 @@ static void suite(void) {
 			const int row = 10 - i / 5 * 5 + i % 5, pe = i / 5 * 5 + 4 - i % 5;
 			ra[i] = A[row]; rb[i] = B[row]; fa[i] = A[pe]; fb[i] = B[pe];
 		}
-		sc_column_ot(3, 5, A, B, one, u, ok);
-		sc_column_ot(3, 5, ra, rb, one, v, ok);
-		sc_column_ot(3, 5, fa, fb, one, w, ok);
+		sc_column_ot(3, 5, A, B, 2, one, u, ok);
+		sc_column_ot(3, 5, ra, rb, 2, one, v, ok);
+		sc_column_ot(3, 5, fa, fb, 2, one, w, ok);
 		for (int i = 0; i < 15; i++) {
 			order = sc_max(order, fabs(u[i] - v[10 - i / 5 * 5 + i % 5]));
 			flip = sc_max(flip, fabs(u[i] + w[i / 5 * 5 + 4 - i % 5]));
@@ -131,6 +137,7 @@ static void suite(void) {
 	sc_opts o;
 	sc_opts_default(&o);
 	sc_result r, s;
+	for (size_t i = 0; i < nv; i++) b[i] /= 3;
 	check("estimate, status", sc_estimate(&g, a, b, &o, one, &r), 0);
 	check("estimate with 4 threads, status", sc_estimate(&g, a, b, &o, four, &s), 0);
 	check("fields differ with the thread count", memcmp(r.field, s.field, nv * sizeof(double)) != 0, 0);
@@ -139,7 +146,7 @@ static void suite(void) {
 		if (img[i] > 60) { err += pow(r.field[i] - truth[i], 2); before += pow(truth[i], 2); }
 		if (i % (size_t)g.d[2]) bound = sc_max(bound, fabs(r.field[i] - r.field[i - 1]));
 	}
-	check("field error / field, rms in the head", sqrt(err / before), 0.15);
+	check("field error / field, rms in the head with 3:1 gain", sqrt(err / before), 0.15);
 	check("steepest |du/dPE|", bound, 0.99 + 1e-12);
 	for (int cubic = 0; cubic < 2; cubic++) {
 		double worst = 0;

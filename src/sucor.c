@@ -49,7 +49,7 @@ static void note(const char *what) {
 typedef struct { const char *name; char type; void *to; const char *help; } option; // b: flag, i, d: double, s
 
 static void usage(const char *line, const char *about, const option *o) {
-	printf("usage: %s [options]\n\n%s\n\noptions:\n", line, about);
+	printf("usage: %s [options]\n\nC port of the DIPY team's Python reference implementation of SuCor.\n%s\n\noptions:\n", line, about);
 	for (; o->name; o++) {
 		printf("  --%-22s %s", o->name, o->help);
 		if (o->type == 's' && *(const char **)o->to) printf(" [%s]", *(const char **)o->to);
@@ -229,16 +229,16 @@ static int pick_b0(int ref, const char *bvals, int nt) {
 
 static void mean_below(const sc_image *img, const sc_geom *g, const double *bvals, double thr, double *out) {
 	double *v = NEED(double, g->nv);
-	int n = 0;
+	int n = 0, last = -1;
+	for (int t = 0; t < img->s.nt; t++)
+		if (bvals[t] < thr) { last = t; n++; }
+	if (!n) die("%s has no b0", img->path);
 	memset(out, 0, g->nv * sizeof(double));
-	for (int t = 0; t < img->s.nt; t++) {
+	for (int t = 0; t <= last; t++) {
 		if (!(bvals[t] < thr)) continue;
 		sc_load(&img->s, t, g, v);
-		for (size_t i = 0; i < g->nv; i++) out[i] += v[i];
-		n++;
+		sc_add_b0(&img->s, g->nv, v, out, t == last ? n : 0);
 	}
-	if (!n) die("%s has no b0", img->path);
-	for (size_t i = 0; i < g->nv; i++) out[i] /= n;
 	free(v);
 }
 
@@ -459,7 +459,7 @@ static int main_sucor(int argc, char **argv) {
 		{ "interpolation", 's', &interp, "linear or cubic" },
 		{ "skip_refine", 'b', &no_refine, "skip the refinement on the images" },
 		{ "skip_align_arms", 'b', &no_align, "skip motion between the two inputs" },
-		{ "skip_harmonize_gain", 'b', &no_gain, "skip their smooth intensity ratio" },
+		{ "skip_harmonize_gain", 'b', &no_gain, "skip global and smooth intensity matching" },
 		{ "eddy", 'b', &eddy, "diffusion: also correct eddy currents and motion of every volume" },
 		{ "eddy_iters", 'i', &rounds, "with --eddy: rounds of prediction and correction" },
 		{ "bvalues_files_plus", 's', &bval[0], "b-values (default with --eddy: next to the image)" },
@@ -485,10 +485,10 @@ static int main_sucor(int argc, char **argv) {
 		{ "out_pileup_mask", 's', &o_pile, "compression >= 0.85" },
 		{ "out_misfit", 's', &o_misfit, "relative difference of the corrected pair" },
 		{ "out_field_sd", 's', &o_sd, "standard deviation of the field, voxels" },
-		{ "version", 'b', &version, "print the version" }, { "help", 'b', &help, "this text" }, { 0 }
+		{ "version", 'b', &version, "print the SuCor and reference DIPY versions" }, { "help", 'b', &help, "this text" }, { 0 }
 	};
 	const int n = parse(argc, argv, opts, pos, 2);
-	if (version) { puts("sucor " SUCOR_VERSION); return 0; }
+	if (version) { puts("sucor " SUCOR_VERSION "\nDIPY 1.13.0.dev0+git20261224.93ce41b"); return 0; }
 	if (help || n < 2) {
 		usage("sucor <PE+ image> <PE- image>", "Susceptibility distortion correction of opposite phase-encoding EPI.\n"
 		      "`sucor eddy --help`: eddy-current and motion correction of one series.", opts);
@@ -574,7 +574,7 @@ static int main_sucor(int argc, char **argv) {
 	sc_result r;
 	check(sc_estimate(&g, a, b, &o, pool, &r));
 	if (r.moved) fprintf(stderr, "           motion between the inputs: %.2f mm, %.2f deg\n", r.motion_mm, r.motion_deg);
-	if (o.gain) fprintf(stderr, "           rms log intensity ratio %.3f\n", r.rms_log_gain);
+	if (o.gain) fprintf(stderr, "           residual rms log intensity ratio %.3f\n", r.rms_log_gain);
 
 	// the field of the data being corrected; that of the PE+ data otherwise
 	char d[3][16] = { "", "", "" };

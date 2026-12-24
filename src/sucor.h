@@ -56,7 +56,7 @@ typedef struct {
 	double tau;         // edge knee of the field regularization (1.5)
 	int refine;         // Stage 4
 	int align;          // Stage 0
-	int gain;           // Stage 1
+	int gain;           // global gain before alignment and smooth gain in Stage 1
 	double field_scale; // readout time of the data / that of the pair
 	int gpu;            // Stage 4 on WebGPU: only if sc_gpu_available()
 } sc_opts;

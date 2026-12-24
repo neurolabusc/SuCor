@@ -83,7 +83,7 @@ KATTR static void KERN(rigid_equations)(const float *mov, const float *fix, cons
 		const float *corner = mov + 4 * ((size_t)at_x[0].base * s0 + (size_t)at_x[1].base * s1 + (size_t)at_x[2].base);
 		const float *near[4] = { corner, corner + up1, corner + up0, corner + up0 + up1 };
 		for (int from = 0; from < lines[l].n; from += RUN) {
-			float at[RUN], M[RUN][4], J[NJ + 1][RUN];
+			float at[RUN], J[NJ + 1][RUN];
 			int m = 0;
 			for (int n = from; n < lines[l].n && n < from + RUN; n++) {
 				const int k = (int)active[n];
@@ -99,43 +99,54 @@ KATTR static void KERN(rigid_equations)(const float *mov, const float *fix, cons
 			if (!m) continue;
 			const int voxels = m;
 			for (; m % 4; m++) { at[m] = at[m - 1]; J[10][m] = 0; }
+			const v4f one = v4_set(1), zero = v4_set(0), vjac = v4_set(jac);
+			const v4f vp0 = v4_set(p[0]), vp1 = v4_set(p[1]), vp2 = v4_set(p[2]);
+			const v4f vp3 = v4_set(p[3]), vp4 = v4_set(p[4]), vp5 = v4_set(p[5]);
+			const v4f vp6 = v4_set(p[6]), vp7 = v4_set(p[7]), vp8 = v4_set(p[8]);
+			const v4f vp9 = v4_set(p[9]), vp10 = v4_set(p[10]), vp11 = v4_set(p[11]);
+			const v4f vW0 = v4_set(W[0]), vW1 = v4_set(W[1]), vW2 = v4_set(W[2]);
+			const v4f vW3 = v4_set(W[3]), vW4 = v4_set(W[4]), vW5 = v4_set(W[5]);
+			const v4f vW6 = v4_set(W[6]), vW7 = v4_set(W[7]), vW8 = v4_set(W[8]);
+			const v4f vRe0 = v4_set(Re[0]), vRe1 = v4_set(Re[1]), vRe2 = v4_set(Re[2]);
+			const v4f vef0 = v4_set(ef[0]), vef1 = v4_set(ef[1]), vef2 = v4_set(ef[2]);
 			for (int n = 0; n < m; n += 4) {
-				const v4f run = v4_load(at + n), one = v4_set(1);
+				const v4f run = v4_load(at + n);
 				v4i c0, c1, c2;
 				const v4f wx = KERN(track_cells)(&at_x[0], run, &c0), wy = KERN(track_cells)(&at_x[1], run, &c1), wz = KERN(track_cells)(&at_x[2], run, &c2);
 				const v4f xy = wx * wy, w[4] = { one - wx - wy + xy, wy - xy, wx - xy, xy };
 				const v4i cell = c0 * n0 + c1 * n1 + c2 + __builtin_convertvector(run, v4i);
-				v4f lo[4], hi[4];
+				v4f lo[4], hi[4], o[4];
 				for (int r = 0; r < 4; r++) { hi[r] = w[r] * wz; lo[r] = w[r] - hi[r]; }
 				for (int h = 0; h < 4; h++) {
-					v4f o = v4_set(0);
+					if (n + h >= voxels) { o[h] = zero; continue; }
+					v4f acc = zero;
 					for (int r = 0; r < 4; r++) {
 						const float *f = near[r] + 4 * (ptrdiff_t)cell[h];
-						o = v4_fma(v4_fma(o, v4_load(f), v4_set(lo[r][h])), v4_load(f + up2), v4_set(hi[r][h]));
+						acc = v4_fma(v4_fma(acc, v4_load(f), v4_set(lo[r][h])), v4_load(f + up2), v4_set(hi[r][h]));
 					}
-					v4_store(M[n + h], o);
+					o[h] = acc;
 				}
-			}
-			for (int n = voxels; n < m; n++) memset(M[n], 0, sizeof(M[n]));
-			for (int n = 0; n < m; n++) {
-				const float t = at[n], u = M[n][0], g0 = M[n][1], g1 = M[n][2], g2 = M[n][3];
-				const float a0 = p[0] + p[3] * t, a1 = p[1] + p[4] * t, a2 = p[2] + p[5] * t;
-				const float b0 = p[6] + p[9] * t, b1 = p[7] + p[10] * t, b2 = p[8] + p[11] * t;
-				const float x = jac * (g0 * W[0] + g1 * W[3] + g2 * W[6]);
-				const float y = jac * (g0 * W[1] + g1 * W[4] + g2 * W[7]);
-				const float z = jac * (g0 * W[2] + g1 * W[5] + g2 * W[8]);
-				const float gd = x * Re[0] + y * Re[1] + z * Re[2];
-				J[0][n] = b1 * z - b2 * y;
-				J[1][n] = b2 * x - b0 * z;
-				J[2][n] = b0 * y - b1 * x;
-				J[3][n] = x;
-				J[4][n] = y;
-				J[5][n] = z;
-				J[6][n] = gd * a0 + u * ef[0];
-				J[7][n] = gd * a1 + u * ef[1];
-				J[8][n] = gd * a2 + u * ef[2];
-				J[9][n] = jac * u;
-				J[11][n] = 0;
+				const v4f t0 = V4_SHUFFLE(o[0], o[1], 0, 4, 1, 5), t1 = V4_SHUFFLE(o[0], o[1], 2, 6, 3, 7);
+				const v4f t2 = V4_SHUFFLE(o[2], o[3], 0, 4, 1, 5), t3 = V4_SHUFFLE(o[2], o[3], 2, 6, 3, 7);
+				const v4f u = V4_SHUFFLE(t0, t2, 0, 1, 4, 5), g0 = V4_SHUFFLE(t0, t2, 2, 3, 6, 7);
+				const v4f g1 = V4_SHUFFLE(t1, t3, 0, 1, 4, 5), g2 = V4_SHUFFLE(t1, t3, 2, 3, 6, 7);
+				const v4f a0 = v4_fma(vp0, vp3, run), a1 = v4_fma(vp1, vp4, run), a2 = v4_fma(vp2, vp5, run);
+				const v4f b0 = v4_fma(vp6, vp9, run), b1 = v4_fma(vp7, vp10, run), b2 = v4_fma(vp8, vp11, run);
+				const v4f x = vjac * v4_fma(v4_fma(g0 * vW0, g1, vW3), g2, vW6);
+				const v4f y = vjac * v4_fma(v4_fma(g0 * vW1, g1, vW4), g2, vW7);
+				const v4f z = vjac * v4_fma(v4_fma(g0 * vW2, g1, vW5), g2, vW8);
+				const v4f gd = v4_fma(v4_fma(x * vRe0, y, vRe1), z, vRe2);
+				v4_store(&J[0][n], b1 * z - b2 * y);
+				v4_store(&J[1][n], b2 * x - b0 * z);
+				v4_store(&J[2][n], b0 * y - b1 * x);
+				v4_store(&J[3][n], x);
+				v4_store(&J[4][n], y);
+				v4_store(&J[5][n], z);
+				v4_store(&J[6][n], v4_fma(u * vef0, gd, a0));
+				v4_store(&J[7][n], v4_fma(u * vef1, gd, a1));
+				v4_store(&J[8][n], v4_fma(u * vef2, gd, a2));
+				v4_store(&J[9][n], vjac * u);
+				v4_store(&J[11][n], zero);
 			}
 			// blocks of 2 x 4 pairs stay in registers; the last ones hold a few that are not needed
 			for (int a = 0; a < NJ - 1; a += 2)
@@ -274,7 +285,10 @@ KATTR static int KERN(fit_eddy)(const sc_geom *g, const float *acq, const float 
 }
 
 KATTR static inline int KERN(consecutive)(v4i cell) {
-#if defined(__SSE2__) && !defined(__EMSCRIPTEN__) // SC_AVX2 alone also covers i386 without SSE
+#if defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+	const int32x4_t same = vsubq_s32((int32x4_t)cell, (int32x4_t){0, 1, 2, 3});
+	return vminvq_u32(vceqq_s32(same, vdupq_laneq_s32(same, 0))) != 0;
+#elif defined(__SSE2__) && !defined(__EMSCRIPTEN__) // SC_AVX2 alone also covers i386 without SSE
 	const v4i same = cell - (v4i){0, 1, 2, 3};
 	return _mm_movemask_ps((v4f)(same == V4_SHUFFLE(same, same, 0, 0, 0, 0))) == 15;
 #else

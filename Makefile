@@ -8,13 +8,19 @@ CFLAGS  ?= -Wall -Wextra -Wshadow
 # ties in Stage 2, voxels on the border of the grid in the rigid fit. Costs up to 4%.
 override CFLAGS += -std=gnu99 $(OPT) -ffp-contract=off
 B       ?= build
-ZLIB    ?= -lz  # a zlib-compatible zlib-ng (path to its libz.a) reads and writes faster
-# or ZLIBNG=<build folder of zlib-ng, configured with -DZLIB_COMPAT=ON>: its libz.a and headers
+HOST_OS := $(shell uname -s)
+# macOS links zlib-ng, fetched and built once (needs git and CMake); elsewhere the system zlib.
+# ZLIB=-lz: the system zlib on macOS too. ZLIBNG=<build folder of zlib-ng, configured with
+# -DZLIB_COMPAT=ON>: its libz.a and headers.
+ifeq ($(HOST_OS)$(origin ZLIB),Darwinundefined)
+ZLIBNG  ?= build/zlib-ng-universal
+endif
+ZLIB    ?= -lz
 ifdef ZLIBNG
 ZLIB    = $(ZLIBNG)/libz.a
 $(B)/nifti_io.o $(B)/sc_nii.o: override CFLAGS += -I$(ZLIBNG)
 endif
-LDLIBS  = $(ZLIB) -lm -lpthread
+LDLIBS  = -lm -lpthread
 EXE      = $(if $(filter Windows_NT,$(OS)),.exe)
 CLI     ?= bin/sucor$(EXE)
 
@@ -28,11 +34,10 @@ all: $(CLI)
 
 $(CLI): $(LIBOBJ) $(APP:%=$(B)/%.o)
 	mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $^ $(ZLIB) $(LDLIBS)
 
 # Keep the numerical kernels at -O3. Only the CLI and NIfTI I/O favor size.
 build/release/sucor.o build/release/nifti_io.o: override CFLAGS += -Os
-HOST_OS := $(shell uname -s)
 ifeq ($(HOST_OS),Darwin)
 RELEASE_FLAGS = -arch arm64 -arch x86_64 -mmacosx-version-min=11.0
 RELEASE_LINK = -Wl,-dead_strip
@@ -56,6 +61,9 @@ $(B)/%.o: src/%.c $(HDR) | $(B)
 
 $(B)/nifti_io.o: override CFLAGS += -w -DHAVE_ZLIB
 
+build/zlib-ng-universal/libz.a: scripts/zlib-ng.sh
+	scripts/zlib-ng.sh $(@D)
+
 # make WEBGPU=1 WGPU=<folder with wgpu.h, webgpu.h and libwgpu_native>
 ifdef WEBGPU
 WGPULIB = $(firstword $(wildcard $(WGPU)/libwgpu_native*.dylib $(WGPU)/libwgpu_native*.so $(WGPU)/libwgpu_native*.a))
@@ -65,8 +73,11 @@ override LDLIBS += $(WGPULIB) -Wl,-rpath,$(WGPU)
 endif
 # Rebuild and relink when the setting changes. make 3.81 compares whole seconds, hence the pause.
 $(B)/sc_webgpu.o: $(B)/webgpu.cfg
-$(B)/webgpu.cfg: FORCE | $(B)
-	@echo '$(WEBGPU) $(WGPU)' | cmp -s - $@ || { [ ! -f $@ ] || sleep 1; echo '$(WEBGPU) $(WGPU)' > $@; }
+$(B)/nifti_io.o $(B)/sc_nii.o: $(B)/zlib.cfg $(filter %/libz.a,$(ZLIB))
+$(B)/webgpu.cfg: SETTING = $(WEBGPU) $(WGPU)
+$(B)/zlib.cfg: SETTING = $(ZLIB)
+$(B)/webgpu.cfg $(B)/zlib.cfg: FORCE | $(B)
+	@echo '$(SETTING)' | cmp -s - $@ || { [ ! -f $@ ] || sleep 1; echo '$(SETTING)' > $@; }
 $(B)/sucor_kernels.h: src/sucor_kernels.wgsl | $(B)
 	sed 's/\\/\\\\/g; s/"/\\"/g; s/.*/"&\\n"/' $< > $@
 

@@ -113,8 +113,9 @@ def main(pe):
         same = run(plus, minus, "--skip_refine", "--out_dir", t / "y", "--out_plus", "s.nii.gz", "--out_minus", "./s.nii.gz")
         check("existing files, inputs and doubled outputs are refused", all(x.returncode for x in (again, *over, same)) and not any((t / "y").iterdir())
               and before == ((t / "q/sucor_field.nii.gz").read_bytes(), minus.read_bytes()))
-        r = run(plus, minus, "--skip_refine", "--skip_align_arms", "--out_dir", t / "q", "--force")
-        check("--force replaces outputs", r.returncode == 0 and before[0] != (t / "q/sucor_field.nii.gz").read_bytes())
+        (t / "q/sucor_field.nii.gz").write_bytes(b"old output")
+        r = run(plus, minus, "--skip_refine", "--out_dir", t / "q", "--force")
+        check("--force replaces outputs", r.returncode == 0 and before[0] == (t / "q/sucor_field.nii.gz").read_bytes())
         check("a zero readout time is refused", run(*[write(x, v, None) for x, v in (("PA0", a), ("AP0", b))], "--pe_axis", pe,
                                                    "--estimate_readout", 0.05, "--apply_readout", 0, "--out_dir", t / "x").returncode != 0)
 
@@ -162,6 +163,9 @@ def main(pe):
 
 
 if __name__ == "__main__":
+    import dipy
+
+    check("DIPY version matches the reference", f"DIPY {dipy.__version__}" in run("--version").stdout.splitlines())
     for axis in map(int, sys.argv[1:] or (0, 1, 2)):
         print("PE axis", axis)
         main(axis)

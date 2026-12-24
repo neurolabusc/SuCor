@@ -10,7 +10,7 @@ Keep `SUCOR_VERSION` in `src/sucor.h` and the version in `package.json` identica
 
 The npm package is public. CI enables [provenance](https://docs.npmjs.com/trusted-publishers/) only when the GitHub repository is public.
 
-Use the GitHub environment `npm`. For the first publication of `@niivue/sucor`, set its `NPM_TOKEN` secret to a short-lived granular token authorized to create the public package with bypass 2FA. Remove it after bootstrap.
+Use the GitHub environment `npm`. Until trusted publishing is configured for `@dipy/sucor`, set its `NPM_TOKEN` secret to a short-lived granular token authorized to publish the package with bypass 2FA. Remove it afterwards.
 
 Configure [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) for GitHub Actions, owner `neurolabusc`, repository `SuCor`, workflow `release.yml`, environment `npm`. Allow direct `npm publish`. Set this up within two days of the first OIDC release.
 

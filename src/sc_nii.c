@@ -1,5 +1,6 @@
 // sc_nii.c -- NIfTI files and BIDS sidecars.
 #include <dirent.h>
+#include <pthread.h>
 #include <zlib.h>
 
 #include "sc_core.h"
@@ -43,6 +44,7 @@ void sc_image_free(sc_image *img) {
 
 typedef struct { const float *v; size_t n, blk; double *lo, *hi; int *whole; } scan_ctx;
 
+#if !defined(__aarch64__) || defined(__EMSCRIPTEN__)
 static void scan_task(size_t i0, size_t i1, void *arg, void *ws) {
 	const scan_ctx *c = (const scan_ctx *)arg;
 	(void)ws;
@@ -69,6 +71,7 @@ static void scan_task(size_t i0, size_t i1, void *arg, void *ws) {
 		c->lo[b] = lo; c->hi[b] = hi; c->whole[b] = whole;
 	}
 }
+#endif
 
 #ifdef SC_AVX2
 SC_AVX2_FN static void scan_task_avx2(size_t i0, size_t i1, void *arg, void *ws) {
@@ -102,6 +105,32 @@ SC_AVX2_FN static void scan_task_avx2(size_t i0, size_t i1, void *arg, void *ws)
 		c->lo[b] = lo; c->hi[b] = hi; c->whole[b] = whole;
 	}
 }
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+static void scan_task_neon(size_t i0, size_t i1, void *arg, void *ws) {
+	const scan_ctx *c = (const scan_ctx *)arg;
+	const float32x4_t vinf = vdupq_n_f32(INFINITY);
+	(void)ws;
+	for (size_t b = i0; b < i1; b++) {
+		const size_t s = b * c->blk, e = s + c->blk < c->n ? s + c->blk : c->n;
+		float32x4_t vlo = vdupq_n_f32(INFINITY), vhi = vdupq_n_f32(-INFINITY);
+		uint32x4_t odd = vdupq_n_u32(0);
+		size_t i = s;
+		for (; i + 4 <= e; i += 4) {
+			const float32x4_t x = vld1q_f32(c->v + i);
+			const uint32x4_t fin = vcltq_f32(vabsq_f32(x), vinf);
+			vlo = vbslq_f32(vandq_u32(fin, vcltq_f32(x, vlo)), x, vlo);
+			vhi = vbslq_f32(vandq_u32(fin, vcgtq_f32(x, vhi)), x, vhi);
+			odd = vorrq_u32(odd, vandq_u32(fin, vmvnq_u32(vceqq_f32(x, vrndnq_f32(x)))));
+		}
+		double lo = (double)vminvq_f32(vlo), hi = (double)vmaxvq_f32(vhi);
+		int whole = vmaxvq_u32(odd) == 0;
+		for (; i < e; i++) {
+			const float x = c->v[i];
+			if (isfinite(x)) { lo = sc_min(lo, (double)x); hi = sc_max(hi, (double)x); whole &= x == rintf(x); }
+		}
+		c->lo[b] = lo; c->hi[b] = hi; c->whole[b] = whole;
+	}
+}
 #endif
 
 static void quant_params(const float *v, size_t n, int type, double *out_m, double *out_b, sc_pool *pool) {
@@ -115,6 +144,8 @@ static void quant_params(const float *v, size_t n, int type, double *out_m, doub
 			scan_ctx c = { v, n, blk, lo_a, lo_a + nb, w_a };
 #ifdef SC_AVX2
 			sc_parallel(pool, nb, sc_avx2() ? scan_task_avx2 : scan_task, &c, 0);
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+			sc_parallel(pool, nb, scan_task_neon, &c, 0);
 #else
 			sc_parallel(pool, nb, scan_task, &c, 0);
 #endif
@@ -174,12 +205,46 @@ SC_AVX2_FN static void quantize16_avx2(const float *v, size_t n, int is_signed, 
 		else { const uint16_t t = (uint16_t)c; memcpy(out + i, &t, 2); }
 	}
 }
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+static void quantize16_neon(const float *v, size_t n, int is_signed, double m, double b, void *dst) {
+	const double tmin = is_signed ? INT16_MIN : 0, tmax = is_signed ? INT16_MAX : UINT16_MAX;
+	const float64x2_t vm = vdupq_n_f64(m), vb = vdupq_n_f64(b);
+	const float64x2_t vlo = vdupq_n_f64(tmin), vhi = vdupq_n_f64(tmax);
+	const float64x2_t vinf = vdupq_n_f64(INFINITY), vzero = vdupq_n_f64(0.0);
+	uint16_t *out = (uint16_t *)dst;
+	size_t i = 0;
+	for (; i + 4 <= n; i += 4) {
+		const float32x4_t vf = vld1q_f32(v + i);
+		const float64x2_t d0 = vcvt_f64_f32(vget_low_f32(vf));
+		const float64x2_t d1 = vcvt_f64_f32(vget_high_f32(vf));
+		const uint64x2_t f0 = vcltq_f64(vabsq_f64(d0), vinf);
+		const uint64x2_t f1 = vcltq_f64(vabsq_f64(d1), vinf);
+		const float64x2_t r0 = vbslq_f64(f0, vrndnq_f64(vdivq_f64(vsubq_f64(d0, vb), vm)), vzero);
+		const float64x2_t r1 = vbslq_f64(f1, vrndnq_f64(vdivq_f64(vsubq_f64(d1, vb), vm)), vzero);
+		const float64x2_t c0 = vminq_f64(vmaxq_f64(r0, vlo), vhi);
+		const float64x2_t c1 = vminq_f64(vmaxq_f64(r1, vlo), vhi);
+		const int32x4_t iv = vcombine_s32(vmovn_s64(vcvtq_s64_f64(c0)), vmovn_s64(vcvtq_s64_f64(c1)));
+		if (is_signed) vst1_s16((int16_t *)(out + i), vmovn_s32(iv));
+		else vst1_u16(out + i, vmovn_u32(vreinterpretq_u32_s32(iv)));
+	}
+	for (; i < n; i++) {
+		const double x = isfinite(v[i]) ? rint(((double)v[i] - b) / m) : 0;
+		const double c = sc_min(sc_max(x, tmin), tmax);
+		if (is_signed) { const int16_t t = (int16_t)c; memcpy(out + i, &t, 2); }
+		else { const uint16_t t = (uint16_t)c; memcpy(out + i, &t, 2); }
+	}
+}
 #endif
 
 static void quantize_slice(const float *v, size_t n, int type, double m, double b, void *dst) {
 #ifdef SC_AVX2
 	if ((type == DT_INT16 || type == DT_UINT16) && sc_avx2()) {
 		quantize16_avx2(v, n, type == DT_INT16, m, b, dst);
+		return;
+	}
+#elif defined(__aarch64__) && !defined(__EMSCRIPTEN__)
+	if (type == DT_INT16 || type == DT_UINT16) {
+		quantize16_neon(v, n, type == DT_INT16, m, b, dst);
 		return;
 	}
 #endif
@@ -204,20 +269,45 @@ typedef struct {
 	size_t n, chunk_vox, nchunks, bpe;
 	int datatype, level;
 	double qm, qb;
-	unsigned char **cbuf;
+	unsigned char **cbuf; // compressed chunks not yet written
 	size_t *clen, *ulen;
 	uLong *crc;
-	int *fail;
+	FILE *fp;
+	pthread_mutex_t mtx;  // of cbuf, next, writing and failed
+	size_t next;
+	int writing, failed;
 } gz_ctx;
 
+// Hands over chunk c (NULL: failed). Whoever finds the next chunk of the file ready writes, while the others compress.
+static void gz_deliver(gz_ctx *g, size_t c, unsigned char *buf) {
+	pthread_mutex_lock(&g->mtx);
+	g->cbuf[c] = buf;
+	if (!buf) g->failed = 1;
+	if (!g->writing) {
+		g->writing = 1;
+		while (!g->failed && g->next < g->nchunks && g->cbuf[g->next]) {
+			const size_t k = g->next;
+			pthread_mutex_unlock(&g->mtx);
+			const int ok = fwrite(g->cbuf[k], 1, g->clen[k], g->fp) == g->clen[k];
+			free(g->cbuf[k]);
+			pthread_mutex_lock(&g->mtx);
+			g->cbuf[k] = NULL;
+			g->next++;
+			if (!ok) g->failed = 1;
+		}
+		g->writing = 0;
+	}
+	pthread_mutex_unlock(&g->mtx);
+}
+
 static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
-	const gz_ctx *g = (const gz_ctx *)arg;
+	gz_ctx *g = (gz_ctx *)arg;
 	z_stream zs;
 	memset(&zs, 0, sizeof(zs));
 	// runs only: twice as fast as matching strings; files are 5% smaller (diffusion) to 5% larger (fMRI)
 	const int zinit = deflateInit2(&zs, g->level, Z_DEFLATED, -15, 8, Z_RLE) == Z_OK;
 	for (size_t c = i0; c < i1; c++) {
-		if (!zinit) { g->fail[c] = 1; continue; }
+		if (!zinit) { gz_deliver(g, c, NULL); continue; }
 		const size_t v0 = c * g->chunk_vox;
 		const size_t cnt = g->n - v0 < g->chunk_vox ? g->n - v0 : g->chunk_vox;
 		const size_t hlen = c == 0 ? 352 : 0;
@@ -234,20 +324,20 @@ static void gz_chunk_task(size_t i0, size_t i1, void *arg, void *ws) {
 		}
 		g->crc[c] = crc32(0L, raw, (uInt)raw_len);
 		g->ulen[c] = raw_len;
-		if (c > i0 && deflateReset(&zs) != Z_OK) { g->fail[c] = 1; continue; }
 		const size_t cap = (size_t)deflateBound(&zs, (uLong)raw_len) + 64;
 		unsigned char *out = (unsigned char *)malloc(cap);
-		if (!out) { g->fail[c] = 1; continue; }
-		zs.next_in = (Bytef *)raw;
-		zs.avail_in = (uInt)raw_len;
-		zs.next_out = out;
-		zs.avail_out = (uInt)cap;
-		const int flush = c + 1 == g->nchunks ? Z_FINISH : Z_FULL_FLUSH;
-		const int rc = deflate(&zs, flush);
-		const int ok = flush == Z_FINISH ? rc == Z_STREAM_END : (rc == Z_OK && zs.avail_in == 0);
-		if (!ok) { free(out); g->fail[c] = 1; continue; }
-		g->cbuf[c] = out;
-		g->clen[c] = (size_t)zs.total_out;
+		int ok = out && (c == i0 || deflateReset(&zs) == Z_OK);
+		if (ok) {
+			zs.next_in = (Bytef *)raw;
+			zs.avail_in = (uInt)raw_len;
+			zs.next_out = out;
+			zs.avail_out = (uInt)cap;
+			const int flush = c + 1 == g->nchunks ? Z_FINISH : Z_FULL_FLUSH, rc = deflate(&zs, flush);
+			ok = flush == Z_FINISH ? rc == Z_STREAM_END : (rc == Z_OK && zs.avail_in == 0);
+			g->clen[c] = (size_t)zs.total_out;
+		}
+		if (!ok) { free(out); out = NULL; }
+		gz_deliver(g, c, out);
 	}
 	if (zinit) deflateEnd(&zs);
 }
@@ -262,41 +352,37 @@ static int write_gz_parallel(nifti_image *w, const char *path, const float *v, s
 	if (!nifti_fill_n1hdr(w, hdr)) return -1;
 	const size_t chunk_vox = (2u << 20) / bpe;
 	const size_t nchunks = (n + chunk_vox - 1) / chunk_vox;
-	unsigned char **cbuf = (unsigned char **)calloc(nchunks, sizeof(*cbuf));
-	size_t *clen = SC_NEW(size_t, nchunks), *ulen = SC_NEW(size_t, nchunks);
-	uLong *crc = SC_NEW(uLong, nchunks);
-	int *fail = (int *)calloc(nchunks, sizeof(int));
-	int ok = cbuf && clen && ulen && crc && fail;
+	const int level = nifti_gz_level >= 1 && nifti_gz_level <= 9 ? nifti_gz_level : Z_DEFAULT_COMPRESSION;
+	gz_ctx g = { .v = v, .hdr = hdr, .n = n, .chunk_vox = chunk_vox, .nchunks = nchunks, .bpe = bpe, .datatype = datatype, .level = level, .qm = qm, .qb = qb };
+	g.cbuf = (unsigned char **)calloc(nchunks, sizeof(*g.cbuf));
+	g.clen = SC_NEW(size_t, nchunks);
+	g.ulen = SC_NEW(size_t, nchunks);
+	g.crc = SC_NEW(uLong, nchunks);
+	int ok = g.cbuf && g.clen && g.ulen && g.crc && pthread_mutex_init(&g.mtx, NULL) == 0;
 	if (ok) {
-		const int level = nifti_gz_level >= 1 && nifti_gz_level <= 9 ? nifti_gz_level : Z_DEFAULT_COMPRESSION;
-		gz_ctx g = { v, hdr, n, chunk_vox, nchunks, bpe, datatype, level, qm, qb, cbuf, clen, ulen, crc, fail };
-		ok = sc_parallel(pool, nchunks, gz_chunk_task, &g, 352 + chunk_vox * bpe);
-		for (size_t c = 0; ok && c < nchunks; c++) if (fail[c]) ok = 0;
+		const unsigned char ghdr[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, level == 1 ? 4 : 0, 3 };
+		g.fp = fopen(path, "wb");
+		ok = g.fp && fwrite(ghdr, 1, 10, g.fp) == 10 && sc_parallel(pool, nchunks, gz_chunk_task, &g, 352 + chunk_vox * bpe) && !g.failed;
 		if (ok) {
-			FILE *fp = fopen(path, "wb");
-			if (!fp) ok = 0;
-			else {
-				const unsigned char ghdr[10] = { 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, level == 1 ? 4 : 0, 3 };
-				if (fwrite(ghdr, 1, 10, fp) != 10) ok = 0;
-				uLong total_crc = crc32(0L, Z_NULL, 0);
-				size_t total_len = 0;
-				for (size_t c = 0; ok && c < nchunks; c++) {
-					if (clen[c] && fwrite(cbuf[c], 1, clen[c], fp) != clen[c]) ok = 0;
-					total_crc = crc32_combine(total_crc, crc[c], (z_off_t)ulen[c]);
-					total_len += ulen[c];
-				}
-				const uint32_t c32 = (uint32_t)total_crc, l32 = (uint32_t)total_len;
-				const unsigned char gtrl[8] = {
-					(unsigned char)c32, (unsigned char)(c32 >> 8), (unsigned char)(c32 >> 16), (unsigned char)(c32 >> 24),
-					(unsigned char)l32, (unsigned char)(l32 >> 8), (unsigned char)(l32 >> 16), (unsigned char)(l32 >> 24)
-				};
-				if (ok && fwrite(gtrl, 1, 8, fp) != 8) ok = 0;
-				if (fclose(fp) != 0) ok = 0;
+			uLong total_crc = crc32(0L, Z_NULL, 0);
+			size_t total_len = 0;
+			for (size_t c = 0; c < nchunks; c++) {
+				total_crc = crc32_combine(total_crc, g.crc[c], (z_off_t)g.ulen[c]);
+				total_len += g.ulen[c];
 			}
+			const uint32_t c32 = (uint32_t)total_crc, l32 = (uint32_t)total_len;
+			const unsigned char gtrl[8] = {
+				(unsigned char)c32, (unsigned char)(c32 >> 8), (unsigned char)(c32 >> 16), (unsigned char)(c32 >> 24),
+				(unsigned char)l32, (unsigned char)(l32 >> 8), (unsigned char)(l32 >> 16), (unsigned char)(l32 >> 24)
+			};
+			ok = fwrite(gtrl, 1, 8, g.fp) == 8;
 		}
+		if (g.fp && fclose(g.fp) != 0) ok = 0;
+		if (g.fp && !ok) remove(path);
+		pthread_mutex_destroy(&g.mtx);
 	}
-	if (cbuf) for (size_t c = 0; c < nchunks; c++) free(cbuf[c]);
-	free(cbuf); free(clen); free(ulen); free(crc); free(fail);
+	if (g.cbuf) for (size_t c = 0; c < nchunks; c++) free(g.cbuf[c]);
+	free(g.cbuf); free(g.clen); free(g.ulen); free(g.crc);
 	return ok;
 }
 
